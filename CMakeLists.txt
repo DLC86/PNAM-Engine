@@ -3,7 +3,7 @@ project(paranam_cpugrad LANGUAGES C CXX)
 
 # Standalone PNAM-Engine can fetch the exact MIT compute backend. An embedding
 # build (ParaNAM Trainer) may supply its already checked-out pinned tree.
-set(PNAM_COMPUTE_PIN "e6f6df1300b6d9598f325c28290774b91d8f57dc")
+set(PNAM_COMPUTE_PIN "a8d4627bbfb9510e156a6dc9377cade43ccd1295")
 set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of the ParaNAM cpugrad fork at the pinned revision")
 if(NOT CPUGRAD_DIR)
   include(FetchContent)
@@ -24,9 +24,12 @@ if(PARANAM_CPUGRAD_PIN AND NOT PARANAM_CPUGRAD_PIN STREQUAL PNAM_COMPUTE_PIN)
   message(FATAL_ERROR "PNAM-Engine and Trainer require the same cpugrad revision")
 endif()
 set(PARANAM_CPUGRAD_PIN "${PNAM_COMPUTE_PIN}")
-# The GPL level-loss source is supplied by the consuming engine, not shipped
-# or compiled by standalone cpugrad.
-set(CPUGRAD_EXTERNAL_SHADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/level_loss.comp" CACHE STRING "" FORCE)
+# Level loss is a built-in MIT shader in the new compute backend.
+# Drop a stale external-shader entry left by the former engine build.
+if(DEFINED CPUGRAD_EXTERNAL_SHADERS)
+  list(REMOVE_ITEM CPUGRAD_EXTERNAL_SHADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/level_loss.comp")
+  set(CPUGRAD_EXTERNAL_SHADERS "${CPUGRAD_EXTERNAL_SHADERS}" CACHE STRING "Additional compute shader source paths" FORCE)
+endif()
 
 # AUTO builds gpugrad when the Vulkan SDK (headers + glslc) is found, ON
 # makes a missing SDK an error, OFF builds the CPU-only engine. This is
