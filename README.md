@@ -1,5 +1,7 @@
 # PNAM-Engine
 
+**[PNAM File Specification](PNAM_FILE_SPECIFICATION.md)** — Technical reference for the `.pnam` model format, architectures, weights, controls, and Linear Volume.
+
 GPL-3.0-only native NAM training engine extracted from ParaNAM Trainer 0.11.0. The stable library / C ABI name is `paranam_cpugrad`.
 
 This engine backs all four training devices -- **GPU** (gpugrad Vulkan
