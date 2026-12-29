@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -1661,7 +1662,7 @@ struct GpuSideBase {
     virtual void selectPrefetch(int slot) = 0;
     virtual void releasePrefetch(int slot) = 0;
     virtual void stepResident(const float* weights, const uint32_t* offsets,
-                              const float* coeffs, float* gradient) = 0;
+                              const float* coeffs, float* gradient, size_t* recordingHint = nullptr) = 0;
     virtual void stepBeginResident(const float* weights, const uint32_t* offsets,
                                    const float* coeffs, int totalBatch, float* norms) = 0;
     virtual void stepBegin(const float* weights, const float* inputs, const float* targets,
@@ -1685,6 +1686,10 @@ struct GpuSide : GpuSideBase {
     uint32_t offsetsTable = 0, levelTargets = 0, validationOffsetsTable = 0, referenceOffsetsTable = 0;
     uint32_t referenceShift = 0;
     bool referenceCompatible = false;
+    const bool referenceShadersEnabled = [] {
+        const char* v = std::getenv("PARANAM_CPUGRAD_REFERENCE_SHADERS");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
     std::vector<uint32_t> referenceStarts;
     struct ResidentRecording { bool reference, fullSpectra; uint32_t shift; std::array<float, PNAM_COEFFS> coeffs; };
     std::vector<ResidentRecording> residentRecordings;
@@ -1997,20 +2002,29 @@ struct GpuSide : GpuSideBase {
         }
         if (!usingResidentOffsets) stepRecordingValid = false;
         usingResidentOffsets = true;
-        residentOffsets.resize(2 * batch);
-        for (size_t i = 0; i < residentOffsets.size(); ++i)
-            residentOffsets[i] = residentHalf
-                ? (0x80000000u | uint32_t(2 * streamedSamples() + offsets[i]))
-                : uint32_t(streamedSamples() + offsets[i]);
-        referenceCompatible = !residentHalf && !spectraCacheEnabled && !options.mrstft_residual && !irTail &&
-            !options.deterministic;
-        if (const char* v = std::getenv("PARANAM_CPUGRAD_REFERENCE_SHADERS"))
-            referenceCompatible = referenceCompatible && std::strcmp(v, "0") != 0;
-        referenceShift = offsets[1] - offsets[0]; // uint32 wrap is intentional (same as Bolt)
-        referenceStarts.resize(batch);
-        for (int w = 0; w < batch; ++w) {
-            referenceCompatible = referenceCompatible && offsets[2*w+1] - offsets[2*w] == referenceShift;
-            referenceStarts[w] = residentOffsets[2*w];
+        referenceCompatible = referenceShadersEnabled && !residentHalf && !spectraCacheEnabled &&
+            !options.mrstft_residual && !irTail && !options.deterministic;
+        const auto streamed = uint32_t(streamedSamples());
+        if (referenceCompatible) {
+            referenceShift = offsets[1] - offsets[0]; // uint32 wrap is intentional (same as Bolt)
+            referenceStarts.resize(batch);
+            for (int w = 0; w < batch; ++w) {
+                if (offsets[2*w+1] - offsets[2*w] != referenceShift) {
+                    referenceCompatible = false;
+                    break;
+                }
+                referenceStarts[w] = streamed + offsets[2*w];
+            }
+        }
+        // The conventional resident route consumes one start per window,
+        // not an intermediate pair table. Keep the general format for the
+        // optional FP16 audio, FFT cache, IR and mixed-recording paths.
+        if (!referenceCompatible) {
+            residentOffsets.resize(2 * batch);
+            for (size_t i = 0; i < residentOffsets.size(); ++i)
+                residentOffsets[i] = residentHalf
+                    ? (0x80000000u | uint32_t(2 * streamed + offsets[i]))
+                    : uint32_t(streamed + offsets[i]);
         }
         bool allCached = spectraCacheEnabled;
         if (spectraCacheEnabled) {
@@ -2404,7 +2418,7 @@ struct GpuSide : GpuSideBase {
     }
 
     void stepResident(const float* weights, const uint32_t* offsets,
-                      const float* coeffs, float* gradient) override {
+                      const float* coeffs, float* gradient, size_t* recordingHint) override {
         const auto started = GpuStepTiming::Clock::now();
         require(offsets && coeffs && gradient, "invalid resident GPU step arguments");
         const bool level = levelActive(coeffs);
@@ -2421,13 +2435,24 @@ struct GpuSide : GpuSideBase {
             size_t slot = 0;
             bool found = false;
             if (reuse) {
-                for (; slot < residentRecordings.size(); ++slot) {
-                    const auto& key = residentRecordings[slot];
-                    if (key.reference == referenceRoute() && key.shift == lossShift() &&
-                        key.fullSpectra == useFullSpectra() &&
-                        std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs)) {
-                        found = true; break;
-                    }
+                const auto reference = referenceRoute();
+                const auto shift = lossShift();
+                const auto fullSpectra = useFullSpectra();
+                const auto matches = [&](size_t i) {
+                    const auto& key = residentRecordings[i];
+                    return key.reference == reference && key.shift == shift &&
+                        key.fullSpectra == fullSpectra &&
+                        std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs);
+                };
+                // A native capture normally reuses its own slot. Validate the
+                // hint even after eviction or a generic-path invalidation.
+                if (recordingHint && *recordingHint < residentRecordings.size() &&
+                    matches(*recordingHint)) {
+                    slot = *recordingHint;
+                    found = true;
+                } else {
+                    for (; slot < residentRecordings.size(); ++slot)
+                        if (matches(slot)) { found = true; break; }
                 }
                 if (!found) {
                     ResidentRecording key{referenceRoute(), useFullSpectra(), lossShift(), {}};
@@ -2440,6 +2465,7 @@ struct GpuSide : GpuSideBase {
                         residentRecordings[slot] = key;
                     }
                 }
+                if (recordingHint) *recordingHint = slot;
                 context.SelectRecording(16 + slot);
             }
             if (found && context.CanResubmit()) {
@@ -3974,6 +4000,7 @@ struct PnamHostParametric {
         std::vector<float*> params, moments, variances;
         std::vector<size_t> sizes;
         std::vector<float> packed, gradient;
+        const float* direct = nullptr;
         std::vector<const float*> gradPtrs;
         bool bound = false;
         void bind(float* const* p, float* const* m, float* const* v,
@@ -3988,6 +4015,7 @@ struct PnamHostParametric {
             require(total == expected, "native parametric parameter count mismatch");
             params.assign(p, p+count); moments.assign(m, m+count); variances.assign(v, v+count);
             sizes.assign(n, n+count);
+            direct = nullptr;
             packed.resize(total); gradient.resize(total); gradPtrs.resize(count);
             size_t pos = 0;
             for (size_t i = 0; i < count; ++i) {
@@ -3995,10 +4023,22 @@ struct PnamHostParametric {
             }
             bound = true;
         }
-        void gather() {
+        void useContiguous(const float* data, size_t count) {
+            require(bound && data && count == gradient.size(), "native contiguous parameter count");
             size_t pos = 0;
             for (size_t i = 0; i < sizes.size(); ++i) {
-                std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
+                require(params[i] == data+pos, "native contiguous parameter layout");
+                pos += sizes[i];
+            }
+            direct = data;
+        }
+        const float* data() const { return direct ? direct : packed.data(); }
+        void gather() {
+            if (!direct) {
+                size_t pos = 0;
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
+                }
             }
             std::fill(gradient.begin(), gradient.end(), 0.f);
         }
@@ -4009,11 +4049,13 @@ struct PnamHostParametric {
     std::vector<float> acoustic[2], gradients[2];
     struct Capture {
         uint32_t input = 0, target = 0, maxStart = 0;
+        size_t recordingHint = std::numeric_limits<size_t>::max();
         std::vector<float> controls, coeffs;
         bool valid = false;
     };
     std::vector<Capture> captures;
-    std::vector<uint32_t> offsets;
+    std::vector<uint32_t> offsets, sampledPositions;
+    std::mt19937 sampler{1};
     std::vector<float*> params, moments, variances;
     std::vector<const float*> gradPtrs;
     std::vector<size_t> sizes;
@@ -4068,6 +4110,7 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
             p->acoustic[side].resize(n); p->gradients[side].resize(n);
         }
         p->offsets.resize(size_t(e->options.batch)*2);
+        p->sampledPositions.resize(size_t(e->options.batch));
         return p.release();
     } catch (const std::exception& ex) { g_error = ex.what(); return nullptr; }
 #else
@@ -4094,6 +4137,19 @@ PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* p, int group,
     return fail("native host parametric step unavailable");
 #endif
 }
+PNAM_PUBLIC int pnam_host_parametric_contiguous(PnamHostParametric* p, int group,
+        const float* data, size_t count) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&] {
+        require(p && group >= 0 && group < 2, "native parametric group missing");
+        p->groups[group].useContiguous(data, count);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)group; (void)data; (void)count;
+    return fail("native host parametric step unavailable");
+#endif
+}
 PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index,
         uint32_t input, uint32_t target, uint32_t maxStart, const float* controls,
         size_t controlCount, const float* coeffs) {
@@ -4103,11 +4159,13 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
         const size_t n = p->film ? p->film->mlp.inputCount() : p->hyper[(p->mask&1) ? 0 : 1]->mlp.inputCount();
         require(controlCount == n && coeffs_valid(coeffs, 1) && coeffs[4] == 0.f,
                 "native parametric capture coefficients or controls");
+        require(coeffs[3] == 0.f || p->engine->options.frames > 1024, "MR-STFT requires frames > 1024");
         require(uint64_t(input)+maxStart <= UINT32_MAX &&
                 uint64_t(target)+maxStart+PNAM_RECEPTIVE_FIELD <= UINT32_MAX, "native capture offset overflow");
         if (p->captures.size() <= index) p->captures.resize(index+1);
         auto& c = p->captures[index];
         c.input = input; c.target = target; c.maxStart = maxStart;
+        c.recordingHint = std::numeric_limits<size_t>::max();
         c.controls.assign(controls, controls+n);
         c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
         for (int w = 0; w < p->engine->options.batch; ++w)
@@ -4142,12 +4200,12 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
             }
         const auto prepared = GpuStepTiming::Clock::now();
         if (p->film)
-            p->film->forwardRow(p->groups[0].packed.data(), c.controls.data(), p->filmRow,
+            p->film->forwardRow(p->groups[0].data(), c.controls.data(), p->filmRow,
                                 p->acoustic[0].empty() ? nullptr : p->acoustic[0].data(),
                                 p->acoustic[1].empty() ? nullptr : p->acoustic[1].data());
         else
             for (int side = 0; side < 2; ++side)
-                if (p->hyper[side]) p->hyper[side]->forwardRow(p->groups[side].packed.data(),
+                if (p->hyper[side]) p->hyper[side]->forwardRow(p->groups[side].data(),
                     c.controls.data(), p->hyperRows[side], p->acoustic[side].data());
         const auto conditioned = GpuStepTiming::Clock::now();
         int status;
@@ -4156,18 +4214,23 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 nullptr, nullptr, p->offsets.data(), c.coeffs.data(), p->gradients[0].data(), p->gradients[1].data());
         else {
             const int side = p->mask == 1 ? 0 : 1;
-            status = pnam_gpu_step_resident(p->engine, 0, p->acoustic[side].data(),
-                p->offsets.data(), c.coeffs.data(), p->gradients[side].data());
+            // The session registered homogeneous finite coefficients once.
+            // Retain the checked public ABI for callers with arbitrary batches.
+            auto& gpuSide = sideAt(p->engine, 0);
+            gpuSide.stepResident(p->acoustic[side].data(), p->offsets.data(),
+                c.coeffs.data(), p->gradients[side].data(), &c.recordingHint);
+            status = finishStepStatus(p->engine, p->gradients[side].data(),
+                gpuSide.count(), nullptr, nullptr, nullptr);
         }
         if (status != PNAM_OK) return status;
         const auto acoustic = GpuStepTiming::Clock::now();
         if (p->film)
-            p->film->backwardRow(p->groups[0].packed.data(), p->filmRow,
+            p->film->backwardRow(p->groups[0].data(), p->filmRow,
                 p->gradients[0].empty() ? nullptr : p->gradients[0].data(),
                 p->gradients[1].empty() ? nullptr : p->gradients[1].data(), p->groups[0].gradient.data());
         else
             for (int side = 0; side < 2; ++side)
-                if (p->hyper[side]) p->hyper[side]->backwardRow(p->groups[side].packed.data(),
+                if (p->hyper[side]) p->hyper[side]->backwardRow(p->groups[side].data(),
                    p->hyperRows[side], p->gradients[side].data(), p->groups[side].gradient.data());
         const auto backward = GpuStepTiming::Clock::now();
         for (size_t j = 0; j < p->rates.size(); ++j) p->rates[j] = p->baseRate[j] ? audioRate : hyperRate;
@@ -4206,6 +4269,40 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
     });
 #else
     (void)p; (void)capture; (void)positions; (void)count; (void)step; (void)audioRate; (void)hyperRate; (void)decay; (void)clip; (void)adamw;
+    return fail("native host parametric step unavailable");
+#endif
+}
+// Bolt-style benchmark sampler and round: no Python calls or allocations
+// between steps. Production training can still supply its exact scheduled
+// windows through pnam_host_parametric_step.
+PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* p,
+        size_t firstStep, size_t captures, uint32_t windows, uint32_t stride,
+        double seconds, double audioRate, double hyperRate, double decay,
+        double clip, int adamw, size_t* completed) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]() -> int {
+        require(p && completed && firstStep && captures && captures <= p->captures.size() &&
+                windows && stride && isFinite(seconds) && seconds >= 0. &&
+                uint64_t(windows-1)*stride <= UINT32_MAX, "native sampled round arguments");
+        *completed = 0;
+        for (size_t c = 0; c < captures; ++c)
+            require(p->captures[c].valid && uint64_t(windows-1)*stride <= p->captures[c].maxStart,
+                    "native sampled capture invalid");
+        const auto started = GpuStepTiming::Clock::now();
+        do {
+            for (auto& pos : p->sampledPositions) pos = (p->sampler() % windows)*stride;
+            const size_t step = firstStep + *completed;
+            const int rc = pnam_host_parametric_step(p, (step-1)%captures,
+                p->sampledPositions.data(), p->sampledPositions.size(), step,
+                audioRate, hyperRate, decay, clip, adamw);
+            if (rc != PNAM_OK) return rc;
+            ++*completed;
+        } while (GpuStepTiming::ms(started, GpuStepTiming::Clock::now()) < seconds*1000.);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)firstStep; (void)captures; (void)windows; (void)stride; (void)seconds;
+    (void)audioRate; (void)hyperRate; (void)decay; (void)clip; (void)adamw; (void)completed;
     return fail("native host parametric step unavailable");
 #endif
 }

@@ -479,11 +479,21 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* engin
 PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* session);
 PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* session, int group,
     float* const* params, float* const* moments, float* const* variances, const size_t* sizes, size_t count);
+/* Optional contiguous shared parameter storage. Must outlive the session and
+ * match the concatenated arrays of the bound group exactly. */
+PNAM_PUBLIC int pnam_host_parametric_contiguous(PnamHostParametric* session, int group,
+    const float* data, size_t count);
 PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* session, size_t index,
     uint32_t input, uint32_t target, uint32_t max_start, const float* controls, size_t control_count, const float* coeffs);
 PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* session, size_t capture,
     const uint32_t* positions, size_t count, size_t step, double audio_rate, double hyper_rate,
     double decay, double clip, int adamw);
+/* Run a Bolt-style sampled round, using the session's persistent MT19937.
+ * seconds == 0 executes exactly one step. completed counts successful steps. */
+PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* session,
+    size_t first_step, size_t captures, uint32_t windows, uint32_t stride,
+    double seconds, double audio_rate, double hyper_rate, double decay, double clip,
+    int adamw, size_t* completed);
 PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* totals, int reset);
 
 #ifdef __cplusplus
