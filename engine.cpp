@@ -3588,16 +3588,19 @@ PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weight
 #endif
 }
 
-PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
+static int packedStepImpl(PnamGpuEngine* e, const float* liteWeights,
         const float* fullWeights, const float* inputs, const float* targets,
-        const uint32_t* offsets, const float* coeffs, float* liteGrad, float* fullGrad) {
+        const uint32_t* offsets, const float* coeffs, float* liteGrad, float* fullGrad,
+        size_t* recordingHint, bool registeredCapture) {
     return guard([&]() -> int {
 #ifndef PNAM_CPUGRAD_NO_GPU
         require(e && e->packed && liteWeights && fullWeights && coeffs && liteGrad && fullGrad
                 && (offsets || (inputs && targets)), "invalid packed GPU step arguments");
-        require(coeffs_valid(coeffs, e->options.batch) && coeffs_homogeneous(coeffs, e->options.batch),
-                "invalid packed GPU coefficients");
-        require(coeffs[3] == 0.f || e->options.frames > 1024, "MR-STFT requires frames > 1024");
+        if (!registeredCapture) {
+            require(coeffs_valid(coeffs, e->options.batch) && coeffs_homogeneous(coeffs, e->options.batch),
+                    "invalid packed GPU coefficients");
+            require(coeffs[3] == 0.f || e->options.frames > 1024, "MR-STFT requires frames > 1024");
+        }
         auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
         auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
         auto& context = lite.context;
@@ -3628,15 +3631,24 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
         size_t slot = 0;
         bool found = false;
         if (reuse) {
-            for (; slot < e->packedRecordings.size(); ++slot) {
-                const auto& key = e->packedRecordings[slot];
-                if (key.resident == (offsets != nullptr) &&
-                    key.liteFullSpectra == lite.useFullSpectra() && key.fullFullSpectra == full.useFullSpectra() &&
-                    key.reference == lite.referenceRoute() && key.shift == lite.lossShift() &&
-                    std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs)) {
-                    found = true;
-                    break;
-                }
+            const auto liteSpectra = lite.useFullSpectra();
+            const auto fullSpectra = full.useFullSpectra();
+            const auto reference = lite.referenceRoute();
+            const auto shift = lite.lossShift();
+            const auto matches = [&](size_t i) {
+                const auto& key = e->packedRecordings[i];
+                return key.resident == (offsets != nullptr) &&
+                    key.liteFullSpectra == liteSpectra && key.fullFullSpectra == fullSpectra &&
+                    key.reference == reference && key.shift == shift &&
+                    std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs);
+            };
+            if (recordingHint && *recordingHint < e->packedRecordings.size() &&
+                matches(*recordingHint)) {
+                slot = *recordingHint;
+                found = true;
+            } else {
+                for (; slot < e->packedRecordings.size(); ++slot)
+                    if (matches(slot)) { found = true; break; }
             }
             if (!found) {
                 PnamGpuEngine::PackedRecording key{offsets != nullptr, lite.useFullSpectra(), full.useFullSpectra(), lite.referenceRoute(), lite.lossShift(), {}};
@@ -3650,6 +3662,7 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
                 }
             }
         }
+        if (reuse && recordingHint) *recordingHint = slot;
         context.SelectRecording(16 + slot);
         if (found && context.CanResubmit()) {
             if (offsets) {
@@ -3688,9 +3701,17 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
 #else
         (void)e; (void)liteWeights; (void)fullWeights; (void)inputs; (void)targets;
         (void)offsets; (void)coeffs; (void)liteGrad; (void)fullGrad;
+        (void)recordingHint; (void)registeredCapture;
         return fail("built without gpugrad/Vulkan");
 #endif
     });
+}
+
+PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
+        const float* fullWeights, const float* inputs, const float* targets,
+        const uint32_t* offsets, const float* coeffs, float* liteGrad, float* fullGrad) {
+    return packedStepImpl(e, liteWeights, fullWeights, inputs, targets, offsets,
+                          coeffs, liteGrad, fullGrad, nullptr, false);
 }
 
 PNAM_PUBLIC int pnam_gpu_step(PnamGpuEngine* e, int side, const float* weights,
@@ -4210,8 +4231,9 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         const auto conditioned = GpuStepTiming::Clock::now();
         int status;
         if (p->mask == 3)
-            status = pnam_gpu_packed_step(p->engine, p->acoustic[0].data(), p->acoustic[1].data(),
-                nullptr, nullptr, p->offsets.data(), c.coeffs.data(), p->gradients[0].data(), p->gradients[1].data());
+            status = packedStepImpl(p->engine, p->acoustic[0].data(), p->acoustic[1].data(),
+                nullptr, nullptr, p->offsets.data(), c.coeffs.data(), p->gradients[0].data(),
+                p->gradients[1].data(), &c.recordingHint, true);
         else {
             const int side = p->mask == 1 ? 0 : 1;
             // The session registered homogeneous finite coefficients once.
