@@ -155,10 +155,15 @@ GPU sessions compute window-dependent segment ESR and level coefficients nativel
 heterogeneous losses use the native host loss with GPU acoustic adjoints.
 Short fused GPU graphs are optional; if they do not fit, existing arenas and
 multi-device partitions are reused, padding only acoustic adjoints, never loss
-statistics. If a
-resident parameter optimizer cannot consume the geometry or loss, its parameters
+statistics. If a resident parameter optimizer cannot consume the geometry or loss, its parameters
 and Adam moments are synchronized once and subsequent updates remain native on
-the host. Legacy arithmetic and other unsupported combinations may still use
-compatibility callbacks. These callbacks must not advance Adam
+the host. Legacy recipe clocks, scalar host arithmetic, single-width sessions and
+structurally inactive Adam ranges are handled by the native dispatcher.
+Native profiling records host phases and per-device kernel totals, including
+joined and short auxiliary graphs, without switching to per-batch Python.
+Joined MSE units are distributed among the selected GPU partitions by relative
+capacity, with a native non-joined retry if an auxiliary arena cannot fit.
+Compatibility callbacks remain for older binaries, unsupported model/optimizer
+families, resource failure and explicit native-session opt-outs. These callbacks must not advance Adam
 on a rejected update. The ABI also exposes native CPU loss/MSE dispatch and
 grouped optimizers for those compatible fallback operations.

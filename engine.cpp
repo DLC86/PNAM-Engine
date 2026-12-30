@@ -34,6 +34,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <list>
+#include <map>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -4416,6 +4417,7 @@ struct PnamTrainingGroup {
 };
 
 struct PnamHostParametric {
+    bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GPU
     PnamGpuEngine* engine = nullptr;
     unsigned mask = 0;
@@ -4423,6 +4425,7 @@ struct PnamHostParametric {
     bool deterministic=false,wide=false,split=false;
     size_t irTail=0;
     bool hostIr=false,fftIr=false,convergence=true,activationReuse=false,joinedRejected=false;
+    bool profiling=false,clipZero=false,scalarArithmetic=false;
     struct Joined { size_t batch=0;std::unique_ptr<GpuSideBase> context; };
     Joined joined[2][2], exceptional[2];
     float batchFloor=-300.f;int batchWorkers=1;bool batchResidual=false;
@@ -4437,6 +4440,7 @@ struct PnamHostParametric {
         std::array<float,6> norms{};
         std::vector<float> grad,raw,rawGrad;
         std::vector<std::unique_ptr<PnamFirFft>> fir;
+        Joined joined[2];
     };
     std::vector<Part> parts;
     PnamGpuEngine* conditionerEngine(int side) const {
@@ -4549,6 +4553,7 @@ struct PnamHostParametric {
                         else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
                         sideAt(source,slot).copyTuningTo(*cache.context);
                         if(taps)cache.context->setIrMode(true);
+                        if(profiling)cache.context->profile(true);
                     }catch(const std::exception&){cache.context.reset();}
                 }
                 if(cache.context){
@@ -4615,6 +4620,43 @@ struct PnamHostParametric {
     // A resident conditioner cannot consume a heterogeneous loss or a
     // different geometry. Transfer its exact moments once, then keep the
     // native host optimizer for the remainder of this session.
+    std::map<std::string,std::pair<double,size_t>> profileTotals;
+    template<class F> void visitProfileGraphs(F fn){
+        if(split){
+            size_t index[2]{};
+            for(auto& part:parts){
+                const auto label=std::string(part.engine->packed?"Full+Lite":part.side?"Full":"Lite")+
+                    " GPU "+std::to_string(index[part.side]++);
+                if(!part.engine->packed || part.side==1 || !(mask&2))
+                    fn(sideAt(part.engine,part.nativeSide),label);
+                for(auto& cache:part.joined)if(cache.context)fn(*cache.context,label+" joined");
+            }
+        }else if(engine->packed){
+            fn(sideAt(engine,0),"Full+Lite GPU 0");
+        }else fn(sideAt(engine,0),mask==1?"Lite GPU 0":"Full GPU 0");
+        for(int side=0;side<2;++side){
+            const auto label=std::string(side?"Full":"Lite")+" GPU 0";
+            for(auto& cache:joined[side])if(cache.context)fn(*cache.context,label+" joined");
+            if(exceptional[side].context)fn(*exceptional[side].context,label+" short");
+        }
+    }
+    void beginProfile(){
+        if(profiling)visitProfileGraphs([](auto& graph,const auto&){graph.clearKernelTimes();});
+    }
+    void endProfile(){
+        if(!profiling)return;
+        std::map<std::string,double> batchTimes;
+        visitProfileGraphs([&](auto& graph,const auto& label){
+            double us=0.;size_t count=0;
+            for(size_t i=0;;++i){
+                const char* name=graph.kernelTime(i,&us,&count);
+                if(!name)break;
+                if(count)batchTimes[label+" "+name]+=us/1000.;
+            }
+            graph.clearKernelTimes();
+        });
+        for(auto& [key,ms]:batchTimes){auto& row=profileTotals[key];row.first+=ms;++row.second;}
+    }
     void leaveResident(){
         if(!residentOptimizer)return;
         for(int side=0;side<2;++side){
@@ -4638,19 +4680,15 @@ struct PnamHostParametric {
         }
         residentOptimizer=false;
     }
-    bool joinedMse(const Capture& c,const uint32_t* positions) {
+    bool joinedMse(const Capture& c,const uint32_t* positions,size_t count) {
         if(!activationReuse || joinedRejected || deterministic || irTail || hostIr ||
-                !c.hostInput || frames>8192 || c.coeffs[1]!=0.f || c.coeffs[2]!=0.f ||
+                !c.hostInput || c.dynamicLoss || frames>8192 || c.coeffs[1]!=0.f || c.coeffs[2]!=0.f ||
                 c.coeffs[3]!=0.f || c.coeffs[4]!=0.f)return false;
-        if(split){
-            size_t n[2]{};for(const auto& part:parts)++n[part.side];
-            if(n[0]>1 || n[1]>1)return false;
-        }
         std::unordered_map<uint32_t,size_t> byPosition;
-        for(size_t i=0;i<batch;++i)byPosition[positions[i]]=i;
-        std::vector<uint8_t> used(batch);
+        for(size_t i=0;i<count;++i)byPosition[positions[i]]=i;
+        std::vector<uint8_t> used(count);
         std::vector<size_t> paired,solo;
-        for(size_t i=0;i<batch;++i){
+        for(size_t i=0;i<count;++i){
             if(used[i])continue;
             const auto next=uint64_t(positions[i])+frames;
             const auto it=next<=std::numeric_limits<uint32_t>::max()?byPosition.find(uint32_t(next)):byPosition.end();
@@ -4663,42 +4701,77 @@ struct PnamHostParametric {
         const std::vector<size_t>* groups[2]={&paired,&solo};
         try{
             for(int side=0;side<2;++side)if(mask&(1u<<side)){
-                auto* source=conditionerEngine(side);
-                const int slot=source->packed?side:0;
-                const auto [channels,activation,taps]=source->sideConfig[slot];
-                require(!taps,"joined FIR unavailable");
                 auto& gradient=gradients[side];
                 std::fill(gradient.begin(),gradient.end(),0.f);
-                std::vector<float> partial(gradient.size());
-                for(int g=0;g<2;++g){
-                    const size_t n=groups[g]->size();if(!n)continue;
-                    const size_t f=(g==0?2:1)*frames, in=f+PNAM_RECEPTIVE_FIELD;
-                    auto& cache=joined[side][g];
-                    if(!cache.context || cache.batch!=n){
-                        cache.context.reset();
-                        auto opts=source->options;opts.batch=int(n);opts.frames=int(f);
-                        if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
-                        else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
-                        sideAt(source,slot).copyTuningTo(*cache.context);
-                        cache.batch=n;
+                const auto run=[&](PnamGpuEngine* source,int slot,const std::vector<size_t>* const* assignments,
+                                   Joined* caches,std::vector<float>& result){
+                    const auto [channels,activation,taps]=source->sideConfig[slot];
+                    require(!taps,"joined FIR unavailable");
+                    result.assign(gradient.size(),0.f);
+                    std::vector<float> partial(gradient.size());
+                    for(int g=0;g<2;++g){
+                        const auto& selected=*assignments[g];
+                        const size_t n=selected.size();if(!n)continue;
+                        const size_t f=(g==0?2:1)*frames, in=f+PNAM_RECEPTIVE_FIELD;
+                        auto& cache=caches[g];
+                        if(!cache.context || cache.batch!=n){
+                            cache.context.reset();
+                            auto opts=source->options;opts.batch=int(n);opts.frames=int(f);
+                            if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
+                            else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
+                            sideAt(source,slot).copyTuningTo(*cache.context);
+                            if(profiling)cache.context->profile(true);
+                            cache.batch=n;
+                        }
+                        std::vector<float> x(n*in),y(n*f),co(n*PNAM_COEFFS);
+                        for(size_t j=0;j<n;++j){
+                            const auto i=selected[j];
+                            std::copy_n(c.hostInput+positions[i],in,x.data()+j*in);
+                            std::copy_n(c.hostTarget+positions[i],f,y.data()+j*f);
+                            std::copy_n(c.coeffs.data()+i*PNAM_COEFFS,PNAM_COEFFS,co.data()+j*PNAM_COEFFS);
+                        }
+                        cache.context->step(acoustic[side].data(),x.data(),y.data(),co.data(),partial.data(),nullptr);
+                        for(size_t j=0;j<result.size();++j)result[j]+=partial[j];
                     }
-                    std::vector<float> x(n*in),y(n*f),co(n*PNAM_COEFFS);
-                    for(size_t j=0;j<n;++j){
-                        const auto i=(*groups[g])[j];
-                        std::copy_n(c.hostInput+positions[i],in,x.data()+j*in);
-                        std::copy_n(c.hostTarget+positions[i],f,y.data()+j*f);
-                        std::copy_n(c.coeffs.data()+i*PNAM_COEFFS,PNAM_COEFFS,co.data()+j*PNAM_COEFFS);
+                };
+                if(split){
+                    // Distribute whole joined units by partition capacity,
+                    // allowing pairs to cross the original window boundary.
+                    // Stable load ties preserve reproducible reduction order.
+                    std::vector<Part*> selectedParts;
+                    for(auto& part:parts)if(part.side==side)selectedParts.push_back(&part);
+                    require(!selectedParts.empty(),"missing native joined partitions");
+                    std::vector<std::array<std::vector<size_t>,2>> assignments(selectedParts.size());
+                    std::vector<size_t> load(selectedParts.size(),0);
+                    for(int g=0;g<2;++g)for(auto i:*groups[g]){
+                        size_t best=0;
+                        for(size_t j=1;j<selectedParts.size();++j)
+                            if(double(load[j])/selectedParts[j]->batch < double(load[best])/selectedParts[best]->batch)best=j;
+                        assignments[best][g].push_back(i);load[best]+=g==0?2:1;
                     }
-                    cache.context->step(acoustic[side].data(),x.data(),y.data(),co.data(),partial.data(),nullptr);
-                    for(size_t j=0;j<gradient.size();++j)gradient[j]+=partial[j];
+                    std::vector<std::future<void>> jobs;
+                    for(size_t i=0;i<selectedParts.size();++i){
+                        jobs.push_back(std::async(std::launch::async,[&,i]{
+                            auto* part=selectedParts[i];
+                            const std::vector<size_t>* assigned[2]={&assignments[i][0],&assignments[i][1]};
+                            run(part->engine,part->nativeSide,assigned,part->joined,part->grad);
+                        }));
+                    }
+                    for(auto& job:jobs)job.get();
+                    for(auto& part:parts)if(part.side==side)
+                        for(size_t j=0;j<gradient.size();++j)gradient[j]+=part.grad[j];
+                }else{
+                    auto* source=conditionerEngine(side);
+                    std::vector<float> result;
+                    run(source,source->packed?side:0,groups,joined[side],result);
+                    gradient.swap(result);
                 }
             }
             return true;
         }catch(const std::exception&){
             joinedRejected=true;
             for(auto& side:joined)for(auto& shape:side)shape.context.reset();
-            // The original full-batch graph is still valid. No optimizer
-            // update occurred, so it is safe to retry the acoustic step.
+            for(auto& part:parts)for(auto& shape:part.joined)shape.context.reset();
             return false;
         }
     }
@@ -4838,7 +4911,7 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create_split(
 PNAM_PUBLIC int pnam_host_parametric_options(PnamHostParametric* p,int resident,int conditioner,int adam,int async) {
 #if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
     return guard([&]{
-        require(p && (!(resident || conditioner) || p->mask==3)
+        require(p && (!resident || p->mask==3)
                 && (!adam || bool(p->engine->gpuAdam)) && (!async || adam),
                 "native GPU training options unavailable");
         p->residentOptimizer=resident!=0;p->deviceConditioner=conditioner!=0;
@@ -5004,6 +5077,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         require(isFinite(audioRate) && isFinite(hyperRate) && isFinite(decay) && isFinite(clip),
                 "native parametric invalid optimizer settings");
         const auto started = GpuStepTiming::Clock::now();
+        p->beginProfile();
+        struct EndProfile {PnamHostParametric* p;~EndProfile(){try{p->endProfile();}catch(...){}}} profileGuard{p};
         auto& c = p->captures[capture];
         const size_t frames=size_t(p->frames), inputFrames=frames+p->irTail+PNAM_RECEPTIVE_FIELD;
         for(size_t i=0;i<count;++i)require(positions[i]<=c.maxStart,"native batch outside capture");
@@ -5043,7 +5118,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 norm+=sq;
             }
             if(!isFinite(norm))return PNAM_ERR_NONFINITE;
-            const float scale=float(clip>0.?std::min(1.,clip/(std::sqrt(norm)+1e-6)):1.);
+            const auto residentPrepared=GpuStepTiming::Clock::now();
+            const float scale=float((clip>0. || p->clipZero)?std::min(1.,clip/(std::sqrt(norm)+1e-6)):1.);
             for(int i=0;i<n;++i){
                 auto* device=p->conditionerEngine(slots[i]);
                 int rc=device->packed?pnam_gpu_select_conditioner(device,slots[i]):PNAM_OK;if(rc!=PNAM_OK)return rc;
@@ -5052,7 +5128,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
             }
             p->times[0]+=1;
             p->times[1]+=GpuStepTiming::ms(started,startedOptimizer);
-            p->times[3]+=GpuStepTiming::ms(startedOptimizer,GpuStepTiming::Clock::now());
+            p->times[3]+=GpuStepTiming::ms(startedOptimizer,residentPrepared);
+            p->times[5]+=GpuStepTiming::ms(residentPrepared,GpuStepTiming::Clock::now());
             return PNAM_OK;
         }
         for (int side = 0; side < 2; ++side)
@@ -5063,7 +5140,7 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         const auto prepared = GpuStepTiming::Clock::now();
         if(p->deviceConditioner) {
             for(int side=0;side<2;++side){
-                if(p->film && side!=1)continue;
+                if(p->film && side!=((p->mask&2)?1:0))continue;
                 if(!(p->mask&(1u<<side)))continue;
                 auto& group=p->groups[p->film?0:side];
                 const size_t base=p->film?p->film->fullCount:p->hyper[side]->count;
@@ -5073,8 +5150,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                     p->film?p->filmAcoustic.data():p->acoustic[side].data());
                 if(rc!=PNAM_OK)return rc;
                 if(p->film){
-                    std::copy(p->filmAcoustic.begin(),p->filmAcoustic.end(),p->acoustic[1].begin());
-                    for(size_t k=0;k<p->film->liteIndex.size();++k)p->acoustic[0][k]=p->filmAcoustic[p->film->liteIndex[k]];
+                    if(p->mask&2)std::copy(p->filmAcoustic.begin(),p->filmAcoustic.end(),p->acoustic[1].begin());
+                    if(p->mask&1)for(size_t k=0;k<p->film->liteIndex.size();++k)p->acoustic[0][k]=p->filmAcoustic[p->film->liteIndex[k]];
                 }
             }
         } else if (p->film)
@@ -5087,8 +5164,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                     c.controls.data(), p->hyperRows[side], p->acoustic[side].data());
         const auto conditioned = GpuStepTiming::Clock::now();
         int status;
-        if(exceptional)status=p->exceptionalStep(c,positions,count);
-        else if(p->joinedMse(c,positions))status=PNAM_OK;
+        if(p->joinedMse(c,positions,count))status=PNAM_OK;
+        else if(exceptional)status=p->exceptionalStep(c,positions,count);
         else if(p->split) {
             // Each context has independent command buffers. Split MR-STFT
             // combines the per-part norms before *any* gradient is finalized.
@@ -5207,8 +5284,9 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 auto& group=p->groups[p->film?0:side];
                 const size_t base=p->film?p->film->fullCount:p->hyper[side]->count;
                 if(p->film){
-                    std::copy(p->gradients[1].begin(),p->gradients[1].end(),p->filmGradient.begin());
-                    for(size_t k=0;k<p->film->liteIndex.size();++k)p->filmGradient[p->film->liteIndex[k]]+=p->gradients[0][k];
+                    std::fill(p->filmGradient.begin(),p->filmGradient.end(),0.f);
+                    if(p->mask&2)std::copy(p->gradients[1].begin(),p->gradients[1].end(),p->filmGradient.begin());
+                    if(p->mask&1)for(size_t k=0;k<p->film->liteIndex.size();++k)p->filmGradient[p->film->liteIndex[k]]+=p->gradients[0][k];
                 }
                 auto* device=p->conditionerEngine(side);
                 int rc=device->packed?pnam_gpu_select_conditioner(device,side):PNAM_OK;if(rc!=PNAM_OK)return rc;
@@ -5233,12 +5311,12 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         for (size_t j = 0; j < p->sizes.size(); ++j)
             norm += Mlp::CVec(p->gradPtrs[j], Eigen::Index(p->sizes[j])).cast<double>().squaredNorm();
         if (!std::isfinite(norm)) return PNAM_ERR_NONFINITE;
-        const float factor = float(clip > 0. ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
+        const float factor = float((clip > 0. || p->clipZero) ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
         const float bias2 = float(1.-std::pow(.999,double(step)));
         const double bias1 = 1.-std::pow(.9,double(step));
-        if(p->deterministic){
+        if(p->deterministic || ((p->legacyClock || p->scalarArithmetic) && !p->deviceAdam)){
             const int rc=pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
-                p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,int(clip>0.),int(p->wide),adamw,1);
+                p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,int(clip>0. || p->clipZero),int(p->wide),adamw,1);
             if(rc!=PNAM_OK)return rc;
         } else if(p->deviceAdam){
             const float base=float(*std::max_element(p->rates.begin(),p->rates.end()));
@@ -5372,13 +5450,14 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
                 if(i+1<batches)next=prefetch(i+1,int((i+1)%2));
             }
             const size_t step = firstStep + i - *skipped;
+            const size_t rateIndex=p->legacyClock?i-*skipped:i;
             const int rc = pnam_host_parametric_step(p, captures[i],
-                positions + i*batch, scheduled_count(positions+i*batch,batch), step, rates[2*i], rates[2*i+1],
+                positions + i*batch, scheduled_count(positions+i*batch,batch), step, rates[2*rateIndex], rates[2*rateIndex+1],
                 decay, clip, adamw);
 
             p->prepared=false;
             p->releasePrepared(current);
-            if (rc == PNAM_ERR_NONFINITE) ++*skipped;
+            if (rc == PNAM_ERR_NONFINITE && !p->strictFinite) ++*skipped;
             else if (rc != PNAM_OK) {
                 if(next.valid()){auto unused=next.get();p->releasePrepared(unused);}
                 p->finishAdam();return rc;
@@ -5400,9 +5479,12 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
 
 
 struct PnamHostCpu {
+    bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     int frames=0,batch=0,workers=0,activation=0,mode=0,irTail=0;
     bool fftIr=false, deterministic=false;
+    bool profiling=false;unsigned mask=3;
+    std::array<double,6> times{};
     std::vector<std::unique_ptr<PnamFirFft>> fir[2];
     int channels[2]{};
     float scales[2]{};
@@ -5424,7 +5506,7 @@ struct PnamHostCpu {
     std::vector<const float*> gradPtrs;
     std::vector<size_t> sizes;
     std::vector<double> rates;
-    std::vector<uint8_t> baseRates;
+    std::vector<uint8_t> baseRate;
     struct Capture {
         const float* input=nullptr;
         const float* target=nullptr;
@@ -5444,12 +5526,12 @@ struct PnamHostCpu {
     }
     void bindOptimizer() {
         params.clear(); moments.clear(); variances.clear(); gradPtrs.clear();
-        sizes.clear(); rates.clear(); baseRates.clear();
+        sizes.clear(); rates.clear(); baseRate.clear();
         for (auto& g : groups) if (g.bound)
             for(size_t j=0;j<g.sizes.size();++j) {
                 params.push_back(g.params[j]); moments.push_back(g.moments[j]);
                 variances.push_back(g.variances[j]); gradPtrs.push_back(g.gradPtrs[j]);
-                sizes.push_back(g.sizes[j]); rates.push_back(0.); baseRates.push_back(j==0);
+                sizes.push_back(g.sizes[j]); rates.push_back(0.); baseRate.push_back(j==0);
             }
     }
     PnamA2Kernel* kernel(int side,int length,size_t index) {
@@ -5597,17 +5679,23 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
     return guard([&]()->int{
         require(p && positions && step && count && count<=size_t(p->batch) && capture<p->captures.size() &&
                 p->captures[capture].valid,"invalid native CPU batch");
+        using Clock=std::chrono::steady_clock;
+        const auto now=[&]{return p->profiling?Clock::now():Clock::time_point{};};
+        const auto started=now();
         auto& c=p->captures[capture];const size_t frames=size_t(p->frames);
+        std::vector<int> sides;if(p->mask&2)sides.push_back(1);if(p->mask&1)sides.push_back(0);
         for(size_t i=0;i<count;++i)require(positions[i]<=c.maxStart,"native CPU window outside capture");
         for(int side=0;side<(p->mode==2?1:2);++side){
             require(p->groups[side].bound,"native CPU parameter group unbound");p->groups[side].gather();
         }
+        const auto prepared=now();
         if(p->mode==2) p->film->forwardRow(p->groups[0].data(),c.controls.data(),p->filmRow,
                                            p->weights[0].data(),p->weights[1].data());
         else for(int side=0;side<2;++side)
             if(p->mode==1)p->hyper[side]->forwardRow(p->groups[side].data(),c.controls.data(),
                          p->hyperRows[side],p->weights[side].data());
             else std::copy_n(p->groups[side].data(),p->acousticCount(side),p->weights[side].data());
+        const auto conditioned=now();
         native_batch_coefficients(c.baseCoeffs.data(),c.coeffs.data(),count,size_t(p->batch),frames,
             c.dynamicLoss,c.floorDbfs,c.levelWeight,c.target,positions);
         const bool mse=!p->irTail && !p->deterministic && !c.dynamicLoss && c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
@@ -5628,13 +5716,13 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
         if(windows.size()*2<std::min(count*2,size_t(p->workers))){
             windows.clear();for(size_t i=0;i<count;++i)windows.push_back({i,i,1});
         }
-        const size_t tasks=windows.size()*2;
+        const size_t tasks=windows.size()*sides.size();
         std::vector<int> channels, lengths;std::vector<float> scales;
         std::vector<const float*> weights,inputs,targets;
         std::vector<PnamA2Kernel*> kernels;
         std::vector<std::vector<float>> outputs(tasks),backwards(tasks);
         std::vector<float*> outPtrs,gradPtrs;
-        for(int side:{1,0}){
+        for(int side:sides){
             size_t kernelIndex[2]{};
             for(const auto& g:windows){
                 const size_t i=weights.size();const size_t n=g.n*frames;
@@ -5659,8 +5747,8 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
             if(rc!=PNAM_OK)return rc;
             for(size_t i=0;i<count;++i)std::copy_n(c.target+positions[i],frames,p->targets.data()+i*frames);
             if(c.coeffs[3]!=0.f)p->ensureSpectral(count);
-            for(int side:{1,0}){
-                const size_t offset=side==1?0:windows.size();
+            for(int side:sides){
+                const size_t offset=side==1 || !(p->mask&2)?0:windows.size();
                 for(size_t i=0;i<windows.size();++i){
                     const auto& g=windows[i];const auto& y=outputs[offset+i];
 
@@ -5692,9 +5780,9 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
             rc=pnam_cpu_pool_run(p->pool.get(),kernels.data(),nullptr,errors.data(),gradPtrs.data(),tasks,1);
             if(rc!=PNAM_OK)return rc;
         }
-        for(int side:{1,0}){
+        for(int side:sides){
             auto& g=p->gradients[side];std::fill(g.begin(),g.end(),0.f);
-            const size_t offset=side==1?0:windows.size();
+            const size_t offset=side==1 || !(p->mask&2)?0:windows.size();
             for(size_t i=0;i<windows.size();++i){
                 const float factor=mse?float(windows[i].n):1.f;
                 const auto& row=backwards[offset+i];
@@ -5702,15 +5790,24 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
             }
             if(mse)for(auto& v:g)v/=float(count);
         }
+        const auto acoustic=now();
+        for(int side=0;side<2;++side)if(!(p->mask&(1u<<side)))std::fill(p->gradients[side].begin(),p->gradients[side].end(),0.f);
         if(p->mode==2)p->film->backwardRow(p->groups[0].data(),p->filmRow,
-            p->gradients[0].data(),p->gradients[1].data(),p->groups[0].gradient.data());
+            p->mask&1?p->gradients[0].data():nullptr,p->mask&2?p->gradients[1].data():nullptr,p->groups[0].gradient.data());
         else for(int side=0;side<2;++side)
             if(p->mode==1)p->hyper[side]->backwardRow(p->groups[side].data(),p->hyperRows[side],
                 p->gradients[side].data(),p->groups[side].gradient.data());
             else std::copy(p->gradients[side].begin(),p->gradients[side].end(),p->groups[side].gradient.begin());
-        for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRates[i]?audioRate:hyperRate;
-        return pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
+        const auto backward=now();
+        for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRate[i]?audioRate:hyperRate;
+        rc=pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
             p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,use_clip,p->wide,adamw,p->check);
+        if(p->profiling){
+            const auto done=now();const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+            ++p->times[0];p->times[1]+=ms(started,prepared);p->times[2]+=ms(prepared,conditioned);
+            p->times[3]+=ms(conditioned,acoustic);p->times[4]+=ms(acoustic,backward);p->times[5]+=ms(backward,done);
+        }
+        return rc;
     });
 #else
     (void)p;(void)capture;(void)positions;(void)count;(void)step;(void)audioRate;(void)hyperRate;
@@ -5719,6 +5816,88 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
 #endif
 }
 
+} // extern C
+// The caller binds whole groups for the conditioner, then restricts Adam
+// to sorted ranges of the already-bound parameter tensors.
+template<class Session> static void restrictOptimizer(Session* p,const size_t* indices,
+        const size_t* offsets,const size_t* lengths,size_t count){
+    require(p && indices && offsets && lengths && count,"invalid optimizer view arguments");
+    auto params=p->params, moments=p->moments, variances=p->variances;
+    auto gradients=p->gradPtrs;auto sizes=p->sizes;auto base=p->baseRate;
+    p->params.clear();p->moments.clear();p->variances.clear();p->gradPtrs.clear();
+    p->sizes.clear();p->rates.clear();p->baseRate.clear();
+    size_t previous=0,end=0;
+    for(size_t k=0;k<count;++k){
+        const size_t i=indices[k],offset=offsets[k],len=lengths[k];
+        require(i<sizes.size() && len && offset<=sizes[i] && len<=sizes[i]-offset &&
+            (!k || i>previous || (i==previous && offset>=end)),"invalid optimizer view range");
+        p->params.push_back(params[i]+offset);p->moments.push_back(moments[i]+offset);
+        p->variances.push_back(variances[i]+offset);p->gradPtrs.push_back(gradients[i]+offset);
+        p->sizes.push_back(len);p->rates.push_back(0.);p->baseRate.push_back(base[i]);
+        previous=i;end=offset+len;
+    }
+}
+extern "C" {
+PNAM_PUBLIC int pnam_host_training_views(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* indices,
+        const size_t* offsets,const size_t* lengths,size_t count){
+    return guard([&]{
+        require(bool(gpu)!=bool(cpu),"native optimizer view session");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        if(gpu){require(!gpu->residentOptimizer && !gpu->deviceAdam,"GPU optimizer cannot mask parameters");
+            restrictOptimizer(gpu,indices,offsets,lengths,count);return PNAM_OK;}
+#endif
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+        if(cpu){restrictOptimizer(cpu,indices,offsets,lengths,count);return PNAM_OK;}
+#endif
+        return fail("native optimizer views unavailable");
+    });
+}
+PNAM_PUBLIC int pnam_host_training_options(PnamHostParametric* gpu,PnamHostCpu* cpu,
+        int legacy_clock,int strict_finite,int profiling,unsigned mask,int clip_zero,int scalar_arithmetic){
+    return guard([&]{
+        require(bool(gpu)!=bool(cpu) && mask && mask<=3,"native training options");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        if(gpu){gpu->legacyClock=legacy_clock;gpu->strictFinite=strict_finite;gpu->clipZero=clip_zero;
+            gpu->profiling=profiling;gpu->scalarArithmetic=scalar_arithmetic;gpu->profileTotals.clear();
+            if(scalar_arithmetic){if(gpu->film)gpu->film->mlp.eigen=false;
+                for(auto& branch:gpu->hyper)if(branch)branch->mlp.eigen=false;}
+            if(profiling)gpu->visitProfileGraphs([](auto& graph,const auto&){graph.profile(true);});
+            return PNAM_OK;}
+#endif
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+        if(cpu){cpu->legacyClock=legacy_clock;cpu->strictFinite=strict_finite;cpu->profiling=profiling;
+            cpu->mask=mask;cpu->times.fill(0.);
+            if(scalar_arithmetic){if(cpu->film)cpu->film->mlp.eigen=false;
+                for(auto& branch:cpu->hyper)if(branch)branch->mlp.eigen=false;}
+            return PNAM_OK;}
+#endif
+        return fail("native training options unavailable");
+    });
+}
+PNAM_PUBLIC int pnam_host_cpu_times(PnamHostCpu* p,double* totals,int reset){
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]{require(p && totals,"native CPU timing output");std::copy(p->times.begin(),p->times.end(),totals);
+        if(reset)p->times.fill(0.);return PNAM_OK;});
+#else
+    (void)p;(void)totals;(void)reset;return fail("native CPU timing unavailable");
+#endif
+}
+PNAM_PUBLIC const char* pnam_host_gpu_profile_at(PnamHostParametric* p,size_t index,double* total_ms,size_t* batches){
+#ifndef PNAM_CPUGRAD_NO_GPU
+    if(!p || !total_ms || !batches || index>=p->profileTotals.size())return nullptr;
+    auto it=p->profileTotals.begin();std::advance(it,index);
+    *total_ms=it->second.first;*batches=it->second.second;return it->first.c_str();
+#else
+    (void)p;(void)index;(void)total_ms;(void)batches;return nullptr;
+#endif
+}
+PNAM_PUBLIC void pnam_host_gpu_profile_reset(PnamHostParametric* p){
+#ifndef PNAM_CPUGRAD_NO_GPU
+    if(p)p->profileTotals.clear();
+#else
+    (void)p;
+#endif
+}
 PNAM_PUBLIC int pnam_training_batch_plan(const size_t* lengths, size_t captures,
         size_t batch, int drop_last, PnamTrainingShuffle shuffle, void* context,
         size_t* permutation, size_t* starts, size_t* counts, size_t* total) {
@@ -5784,6 +5963,7 @@ PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCp
         using Clock = std::chrono::steady_clock;
         auto lastPoll = Clock::now();
         size_t done = 0, step = first_step;
+        const bool legacy=session?session->legacyClock:cpu?cpu->legacyClock:false;
         while (done < total) {
             const auto now = Clock::now();
             if (!done || now-lastPoll >= std::chrono::milliseconds(250)) {
@@ -5801,15 +5981,16 @@ PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCp
                 if (cpu) {
                     do {
                         const size_t i=done+completed;
+                        const size_t rateIndex=legacy?step-first_step+completed-skipped:i;
                         const int rc=pnam_host_cpu_step(cpu,captures[i],positions+i*batch,scheduled_count(positions+i*batch,batch),
-                            step+completed-skipped,rates[2*i],rates[2*i+1],decay,clip,use_clip,adamw);
-                        if(rc==PNAM_ERR_NONFINITE)++skipped;
+                            step+completed-skipped,rates[2*rateIndex],rates[2*rateIndex+1],decay,clip,use_clip,adamw);
+                        if(rc==PNAM_ERR_NONFINITE && !cpu->strictFinite)++skipped;
                         else if(rc!=PNAM_OK)return rc;
                         ++completed;
                     } while(completed<block && Clock::now()-started<std::chrono::milliseconds(100));
                 } else {
                     const int rc = pnam_host_parametric_run_schedule(session, captures+done,
-                        positions+done*batch, rates+2*done, block, step, .10, decay, clip,
+                        positions+done*batch, rates+2*(legacy?step-first_step:done), block, step, .10, decay, clip,
                         adamw, &completed, &skipped);
                     if (rc != PNAM_OK) return rc;
                 }

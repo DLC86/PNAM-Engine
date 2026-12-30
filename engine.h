@@ -604,6 +604,14 @@ PNAM_PUBLIC int pnam_training_epoch_loop(size_t start, PnamTrainingEpochCallback
 typedef int (*PnamTrainingPoll)(size_t, void*);
 typedef int (*PnamTrainingFallback)(size_t, size_t*, void*);
 typedef int (*PnamTrainingNativeProgress)(size_t, size_t, size_t, double, void*);
+// Optional native optimizer masks, legacy scheduler policy and profiling.
+PNAM_PUBLIC int pnam_host_training_views(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* indices,
+    const size_t* offsets,const size_t* lengths,size_t count);
+PNAM_PUBLIC int pnam_host_training_options(PnamHostParametric* gpu,PnamHostCpu* cpu,
+    int legacy_clock,int strict_finite,int profiling,unsigned mask,int clip_zero,int scalar_arithmetic);
+PNAM_PUBLIC int pnam_host_cpu_times(PnamHostCpu* session,double* totals,int reset);
+PNAM_PUBLIC const char* pnam_host_gpu_profile_at(PnamHostParametric* session,size_t index,double* total_ms,size_t* batches);
+PNAM_PUBLIC void pnam_host_gpu_profile_reset(PnamHostParametric* session);
 PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCpu* cpu,
     const size_t* captures, const uint32_t* positions, const double* rates,
     size_t total, size_t batch, size_t first_step, double decay, double clip, int use_clip, int adamw,
