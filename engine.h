@@ -511,6 +511,11 @@ PNAM_PUBLIC int pnam_host_parametric_contiguous(PnamHostParametric* session, int
     const float* data, size_t count);
 PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* session, size_t index,
     uint32_t input, uint32_t target, uint32_t max_start, const float* controls, size_t control_count, const float* coeffs);
+/* Streamed capture: buffers are borrowed from the host dataset for the
+ * session lifetime. The native step gathers exact scheduled windows. */
+PNAM_PUBLIC int pnam_host_parametric_capture_host(PnamHostParametric* session, size_t index,
+    const float* input, const float* target, uint32_t max_start, const float* controls,
+    size_t control_count, const float* coefficients);
 PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* session, size_t capture,
     const uint32_t* positions, size_t count, size_t step, double audio_rate, double hyper_rate,
     double decay, double clip, int adamw);
@@ -549,6 +554,10 @@ PNAM_PUBLIC int pnam_host_cpu_bind(PnamHostCpu* session, int group,
 PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* session, size_t index,
     const float* input, const float* target, size_t max_start,
     const float* controls, size_t control_count, const float* coefficients);
+PNAM_PUBLIC int pnam_host_cpu_capture_ex(PnamHostCpu* session, size_t index,
+    const float* input, const float* target, size_t max_start,
+    const float* controls, size_t control_count, const float* coefficients,
+    int dynamic_loss, double floor_dbfs, double level_weight);
 PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* session, size_t capture,
     const uint32_t* positions, size_t count, size_t step, double audio_rate,
     double hyper_rate, double decay, double clip, int use_clip, int adamw);

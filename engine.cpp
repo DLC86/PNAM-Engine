@@ -4295,12 +4295,15 @@ struct PnamHostParametric {
     std::vector<float> acoustic[2], gradients[2];
     struct Capture {
         uint32_t input = 0, target = 0, maxStart = 0;
+        const float* hostInput = nullptr;
+        const float* hostTarget = nullptr;
         size_t recordingHint = std::numeric_limits<size_t>::max();
         std::vector<float> controls, coeffs;
         bool valid = false;
     };
     std::vector<Capture> captures;
     std::vector<uint32_t> offsets, sampledPositions;
+    std::vector<float> streamedInput, streamedTarget;
     std::mt19937 sampler{1};
     std::vector<float*> params, moments, variances;
     std::vector<const float*> gradPtrs;
@@ -4411,6 +4414,7 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
         if (p->captures.size() <= index) p->captures.resize(index+1);
         auto& c = p->captures[index];
         c.input = input; c.target = target; c.maxStart = maxStart;
+        c.hostInput = c.hostTarget = nullptr;
         c.recordingHint = std::numeric_limits<size_t>::max();
         c.controls.assign(controls, controls+n);
         c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
@@ -4423,6 +4427,36 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
     return fail("native host parametric step unavailable");
 #endif
 }
+
+PNAM_PUBLIC int pnam_host_parametric_capture_host(PnamHostParametric* p,size_t index,
+        const float* input,const float* target,uint32_t maxStart,const float* controls,
+        size_t controlCount,const float* coeffs) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{
+        require(p && input && target && controls && coeffs && index<(1u<<20),"invalid native streamed capture");
+        const size_t n=p->film?p->film->mlp.inputCount():p->hyper[(p->mask&1)?0:1]->mlp.inputCount();
+        require(controlCount==n && coeffs_valid(coeffs,1) && coeffs[4]==0.f,
+                "native streamed capture coefficients or controls");
+        require(coeffs[3]==0.f || p->engine->options.frames>1024,"MR-STFT requires frames > 1024");
+        if(p->captures.size()<=index)p->captures.resize(index+1);
+        auto& c=p->captures[index];c.hostInput=input;c.hostTarget=target;c.maxStart=maxStart;
+        c.recordingHint=std::numeric_limits<size_t>::max();
+        c.controls.assign(controls,controls+n);
+        c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
+        for(int w=0;w<p->engine->options.batch;++w)
+            std::copy_n(coeffs,PNAM_COEFFS,c.coeffs.data()+size_t(w)*PNAM_COEFFS);
+        c.valid=true;
+        const size_t frames=size_t(p->engine->options.frames),batch=size_t(p->engine->options.batch);
+        p->streamedInput.resize(batch*(frames+PNAM_RECEPTIVE_FIELD));
+        p->streamedTarget.resize(batch*frames);
+        return PNAM_OK;
+    });
+#else
+    (void)p;(void)index;(void)input;(void)target;(void)maxStart;(void)controls;(void)controlCount;(void)coeffs;
+    return fail("native host parametric step unavailable");
+#endif
+}
+
 PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         const uint32_t* positions, size_t count, size_t step, double audioRate,
         double hyperRate, double decay, double clip, int adamw) {
@@ -4434,10 +4468,16 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 "native parametric invalid optimizer settings");
         const auto started = GpuStepTiming::Clock::now();
         auto& c = p->captures[capture];
+        const size_t frames=size_t(p->engine->options.frames), inputFrames=frames+PNAM_RECEPTIVE_FIELD;
         for (size_t w = 0; w < count; ++w) {
             require(positions[w] <= c.maxStart, "native parametric window outside capture");
-            p->offsets[2*w] = c.input + positions[w];
-            p->offsets[2*w+1] = c.target + positions[w] + PNAM_RECEPTIVE_FIELD;
+            if(c.hostInput){
+                std::copy_n(c.hostInput+positions[w],inputFrames,p->streamedInput.data()+w*inputFrames);
+                std::copy_n(c.hostTarget+positions[w],frames,p->streamedTarget.data()+w*frames);
+            } else {
+                p->offsets[2*w] = c.input + positions[w];
+                p->offsets[2*w+1] = c.target + positions[w] + PNAM_RECEPTIVE_FIELD;
+            }
         }
         for (int side = 0; side < 2; ++side)
             if (p->film ? side == 0 : bool(p->hyper[side])) {
@@ -4457,15 +4497,20 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         int status;
         if (p->mask == 3)
             status = packedStepImpl(p->engine, p->acoustic[0].data(), p->acoustic[1].data(),
-                nullptr, nullptr, p->offsets.data(), c.coeffs.data(), p->gradients[0].data(),
+                c.hostInput?p->streamedInput.data():nullptr,c.hostInput?p->streamedTarget.data():nullptr,
+                c.hostInput?nullptr:p->offsets.data(), c.coeffs.data(), p->gradients[0].data(),
                 p->gradients[1].data(), &c.recordingHint, true);
         else {
             const int side = p->mask == 1 ? 0 : 1;
             // The session registered homogeneous finite coefficients once.
             // Retain the checked public ABI for callers with arbitrary batches.
             auto& gpuSide = sideAt(p->engine, 0);
-            gpuSide.stepResident(p->acoustic[side].data(), p->offsets.data(),
-                c.coeffs.data(), p->gradients[side].data(), &c.recordingHint);
+            if(c.hostInput)
+                gpuSide.step(p->acoustic[side].data(),p->streamedInput.data(),p->streamedTarget.data(),
+                    c.coeffs.data(),p->gradients[side].data(),nullptr);
+            else
+                gpuSide.stepResident(p->acoustic[side].data(), p->offsets.data(),
+                    c.coeffs.data(), p->gradients[side].data(), &c.recordingHint);
             status = finishStepStatus(p->engine, p->gradients[side].data(),
                 gpuSide.count(), nullptr, nullptr, nullptr);
         }
@@ -4630,6 +4675,8 @@ struct PnamHostCpu {
         const float* target=nullptr;
         size_t maxStart=0;
         std::vector<float> controls, coeffs;
+        int dynamicLoss=0;
+        double floorDbfs=0., levelWeight=0.;
         bool valid=false;
     };
     std::vector<Capture> captures;
@@ -4730,10 +4777,13 @@ PNAM_PUBLIC int pnam_host_cpu_bind(PnamHostCpu* p,int group,float* const* params
     return fail("native CPU training graph unavailable");
 #endif
 }
-PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* p,size_t index,const float* input,const float* target,
-        size_t maxStart,const float* controls,size_t controlCount,const float* coeff) {
+PNAM_PUBLIC int pnam_host_cpu_capture_ex(PnamHostCpu* p,size_t index,const float* input,const float* target,
+        size_t maxStart,const float* controls,size_t controlCount,const float* coeff,
+        int dynamicLoss,double floorDbfs,double levelWeight) {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     return guard([&]{
+        require((dynamicLoss==0 || dynamicLoss==PNAM_LOSS_SEGMENT_ESR || dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL)
+                && isFinite(floorDbfs) && isFinite(levelWeight),"invalid dynamic CPU loss");
         require(p && input && target && coeff && index<(1u<<20) && coeffs_valid(coeff,1) && coeff[4]==0.f,
                 "invalid native CPU capture");
         const size_t n=p->mode==2?p->film->mlp.inputCount():p->mode==1?p->hyper[0]->mlp.inputCount():0;
@@ -4743,6 +4793,7 @@ PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* p,size_t index,const float* i
         if(coeff[3]!=0.f)p->ensureSpectral(size_t(p->batch));
         if(p->captures.size()<=index)p->captures.resize(index+1);
         auto& c=p->captures[index];c.input=input;c.target=target;c.maxStart=maxStart;
+        c.dynamicLoss=dynamicLoss;c.floorDbfs=floorDbfs;c.levelWeight=levelWeight;
         if(n)c.controls.assign(controls,controls+n);
         c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
         for(int i=0;i<p->batch;++i)std::copy_n(coeff,PNAM_COEFFS,c.coeffs.data()+i*PNAM_COEFFS);
@@ -4750,8 +4801,13 @@ PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* p,size_t index,const float* i
     });
 #else
     (void)p;(void)index;(void)input;(void)target;(void)maxStart;(void)controls;(void)controlCount;(void)coeff;
+    (void)dynamicLoss;(void)floorDbfs;(void)levelWeight;
     return fail("native CPU training graph unavailable");
 #endif
+}
+PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* p,size_t index,const float* input,const float* target,
+        size_t maxStart,const float* controls,size_t controlCount,const float* coeff) {
+    return pnam_host_cpu_capture_ex(p,index,input,target,maxStart,controls,controlCount,coeff,0,0.,0.);
 }
 PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t* positions,
         size_t count,size_t step,double audioRate,double hyperRate,double decay,double clip,int use_clip,int adamw) {
@@ -4770,7 +4826,29 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
             if(p->mode==1)p->hyper[side]->forwardRow(p->groups[side].data(),c.controls.data(),
                          p->hyperRows[side],p->weights[side].data());
             else std::copy_n(p->groups[side].data(),p->acousticCount(side),p->weights[side].data());
-        const bool mse=c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
+        if(c.dynamicLoss){
+            // Segment ESR and level loss depend on the exact windows in
+            // this batch, not on the capture-wide normalization.
+            const double floorPower=std::pow(10.,c.floorDbfs/10.);
+            std::vector<double> power(count,0.);
+            size_t eligible=0;
+            for(size_t i=0;i<count;++i){
+                const float* y=c.target+positions[i];
+                for(size_t j=0;j<frames;++j)power[i]+=double(y[j])*y[j];
+                if(power[i]+(c.dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL?1e-14*frames:0.)>=floorPower*frames)++eligible;
+            }
+            const double divisor=double(std::max(size_t(1),eligible));
+            for(size_t i=0;i<count;++i){
+                float* co=c.coeffs.data()+i*PNAM_COEFFS;
+                if(c.dynamicLoss==PNAM_LOSS_SEGMENT_ESR)
+                    co[0]=power[i]>=floorPower*frames?float(2./(power[i]+1e-12)/divisor):0.f;
+                else {
+                    co[4]=power[i]+1e-14*frames>=floorPower*frames?float(c.levelWeight*20./(3.*std::log(10.)*frames*divisor)):0.f;
+                    co[5]=float(10.*std::log10(power[i]/frames+2e-14));
+                }
+            }
+        }
+        const bool mse=!c.dynamicLoss && c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
         struct Windows{size_t first,second,n;};
         std::vector<Windows> windows;
         std::vector<uint8_t> used(count,0);

@@ -138,10 +138,11 @@ result and confirms a speed improvement before selecting it.
 The engine exposes native-owned parameter/Adam storage, an epoch dispatcher
 and a batch planner/dispatcher. The planner calls the host's checkpoint-compatible
 random shuffle, preserving the exact existing RNG sequence, window selection
-and legacy capture order. The dispatcher executes resident GPU HyperA2/FiLM
+and legacy capture order. The dispatcher executes GPU Static/HyperA2/FiLM (resident or streamed audio)
 and supported packed CPU Static/HyperA2/FiLM steps directly in C++, with
 bounded blocks for pause/stop polling. The CPU session combines the native
-conditioner, cpugrad window graphs, waveform and MRSTFT loss and grouped
+conditioner, cpugrad window graphs, MSE/segment ESR/dual-file ESR with optional
+level loss, MRSTFT and grouped
 Adam/AdamW. The host retains dataset I/O, progress, validation, checkpoint
 serialization, export, and compatibility callbacks for ineligible paths (for
 example deterministic/legacy arithmetic, trainable IR FFT and other
