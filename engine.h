@@ -510,6 +510,11 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create_split(PnamGpuEngine*
 PNAM_PUBLIC int pnam_host_parametric_options(PnamHostParametric* session, int resident, int conditioner, int adam, int async);
 PNAM_PUBLIC int pnam_host_parametric_prefetch_options(PnamHostParametric* session,int host,int device);
 PNAM_PUBLIC int pnam_host_parametric_activation_options(PnamHostParametric* session,int reuse);
+// Optional host capture access for short and dynamically normalized batches.
+PNAM_PUBLIC int pnam_host_parametric_batch_options(PnamHostParametric* session,float floor,int residual,int convergence,int workers);
+PNAM_PUBLIC int pnam_host_parametric_capture_batch(PnamHostParametric* session,size_t index,const float* input,const float* target,
+    int dynamic_loss,double floor_dbfs,double level_weight);
+PNAM_PUBLIC int pnam_host_parametric_resident_active(PnamHostParametric* session);
 PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* session);
 PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* session, int group,
     float* const* params, float* const* moments, float* const* variances, const size_t* sizes, size_t count);

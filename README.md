@@ -150,7 +150,12 @@ trainable FIR (direct or FFT, including GPU A2 + host FIR), and the GPU
 conditioner, resident parameter optimizer, Adam, asynchronous Adam and
 batch prefetch where compatible. Native FIR performs both convolution and
 adjoints using cached FFT geometry, without calling Python for each window.
-Partial batches, legacy arithmetic and other unsupported combinations may
-still use compatibility callbacks. These callbacks must not advance Adam
+Short batches use their actual window count, including in the MRSTFT reduction.
+GPU sessions compute window-dependent segment ESR and level coefficients natively;
+heterogeneous losses use the native host loss with GPU acoustic adjoints. If a
+resident parameter optimizer cannot consume the geometry or loss, its parameters
+and Adam moments are synchronized once and subsequent updates remain native on
+the host. Legacy arithmetic and other unsupported combinations may still use
+compatibility callbacks. These callbacks must not advance Adam
 on a rejected update. The ABI also exposes native CPU loss/MSE dispatch and
 grouped optimizers for those compatible fallback operations.

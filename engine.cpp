@@ -139,6 +139,43 @@ bool coeffs_homogeneous(const float* coeffs, int batch) {
     return true;
 }
 
+size_t scheduled_count(const uint32_t* positions,size_t capacity) {
+    size_t count=0;
+    while(count<capacity && positions[count]!=UINT32_MAX)++count;
+    require(count>0,"empty native scheduled batch");
+    for(size_t i=count;i<capacity;++i)require(positions[i]==UINT32_MAX,"invalid native short batch padding");
+    return count;
+}
+void native_batch_coefficients(const float* base,float* coeffs,size_t count,size_t capacity,
+        size_t frames,int dynamicLoss,double floorDbfs,double levelWeight,
+        const float* targets,const uint32_t* positions) {
+    for(size_t i=0;i<count;++i){
+        auto* co=coeffs+i*PNAM_COEFFS;
+        std::copy_n(base,PNAM_COEFFS,co);
+        co[0]*=float(double(capacity)/count);co[1]*=float(double(capacity)/count);
+    }
+    if(!dynamicLoss)return;
+    require(targets && positions,"dynamic loss requires capture target");
+    const double threshold=std::pow(10.,floorDbfs/10.)*frames;
+    std::vector<double> power(count,0.);
+    size_t eligible=0;
+    for(size_t i=0;i<count;++i){
+        const auto* y=targets+positions[i];
+        for(size_t j=0;j<frames;++j)power[i]+=double(y[j])*y[j];
+        if(power[i]+(dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL?1e-14*frames:0.)>=threshold)++eligible;
+    }
+    const double divisor=double(std::max(size_t(1),eligible));
+    for(size_t i=0;i<count;++i){
+        auto* co=coeffs+i*PNAM_COEFFS;
+        if(dynamicLoss==PNAM_LOSS_SEGMENT_ESR)
+            co[0]=power[i]>=threshold?float(2./(power[i]+1e-12)/divisor):0.f;
+        else{
+            co[4]=power[i]+1e-14*frames>=threshold?float(levelWeight*20./(3.*std::log(10.)*frames*divisor)):0.f;
+            co[5]=float(10.*std::log10(power[i]/frames+2e-14));
+        }
+    }
+}
+
 size_t count_nonfinite(const float* v, size_t n) {
     size_t bad = 0;
     for (size_t i = 0; i < n; i++) bad += !isFinite(v[i]);
@@ -4387,7 +4424,8 @@ struct PnamHostParametric {
     size_t irTail=0;
     bool hostIr=false,fftIr=false,convergence=true,activationReuse=false,joinedRejected=false;
     struct Joined { size_t batch=0;std::unique_ptr<GpuSideBase> context; };
-    Joined joined[2][2];
+    Joined joined[2][2], exceptional[2];
+    float batchFloor=-300.f;int batchWorkers=1;bool batchResidual=false;
     std::unique_ptr<PnamCpuPool,decltype(&pnam_cpu_pool_destroy)> irPool{nullptr,pnam_cpu_pool_destroy};
     std::vector<std::unique_ptr<PnamSpectral,decltype(&mrstft_destroy)>> irSpectral;
     std::vector<PnamSpectral*> irSpectralPtrs;
@@ -4421,7 +4459,7 @@ struct PnamHostParametric {
     Prepared prepare(size_t capture,const uint32_t* positions,int slot) {
         Prepared result;result.slot=slot;
         const auto& c=captures.at(capture);
-        if(!c.hostInput)return result;
+        if(!c.hostInput || scheduled_count(positions,batch)!=batch)return result;
         const size_t in=frames+irTail+PNAM_RECEPTIVE_FIELD;
         result.x.resize(batch*in);result.y.resize(batch*frames);
         for(size_t w=0;w<batch;++w){
@@ -4447,6 +4485,11 @@ struct PnamHostParametric {
         uint32_t input = 0, target = 0, maxStart = 0;
         const float* hostInput = nullptr;
         const float* hostTarget = nullptr;
+        const float* fallbackInput=nullptr;
+        const float* fallbackTarget=nullptr;
+        std::array<float,PNAM_COEFFS> baseCoeffs{};
+        int dynamicLoss=0;
+        double floorDbfs=0.,levelWeight=0.;
         size_t recordingHint = std::numeric_limits<size_t>::max();
         std::vector<float> controls, coeffs;
         bool valid = false;
@@ -4462,6 +4505,108 @@ struct PnamHostParametric {
     std::vector<uint8_t> baseRate;
     std::vector<float> adamScratch;
     std::array<double, 6> times{};
+    // Exceptional batches keep the native optimizer/session. Use the exact
+    // acoustic geometry and the native loss on the original window boundaries.
+    int exceptionalStep(const Capture& c,const uint32_t* positions,size_t count) {
+        const auto* input=c.hostInput?c.hostInput:c.fallbackInput;
+        const auto* target=c.hostTarget?c.hostTarget:c.fallbackTarget;
+        require(input && target,"native exceptional batch requires host capture");
+        const size_t in=frames+irTail+PNAM_RECEPTIVE_FIELD;
+        std::vector<float> x(count*in),y(count*frames);
+        for(size_t i=0;i<count;++i){
+            std::copy_n(input+positions[i],in,x.data()+i*in);
+            std::copy_n(target+positions[i],frames,y.data()+i*frames);
+        }
+        const bool spectral=c.coeffs[3]!=0.f;
+        const bool fused = count!=batch && !c.dynamicLoss && !hostIr && coeffs_homogeneous(c.coeffs.data(),int(count));
+        if(!fused && !irPool)irPool.reset(pnam_cpu_pool_create(size_t(batchWorkers)));
+        require(fused || bool(irPool),"native exceptional loss pool");
+        if(!fused && spectral)while(irSpectral.size()<count){
+            auto* state=mrstft_create_floor(int(frames),0,batchFloor);
+            require(state,"native exceptional spectral state");
+            irSpectral.emplace_back(state,mrstft_destroy);
+            require(!batchResidual || mrstft_enable_residual(state)==PNAM_OK,"native exceptional residual state");
+            irSpectralPtrs.push_back(state);
+        }
+        for(int side=0;side<2;++side)if(mask&(1u<<side)){
+            auto* source=conditionerEngine(side);
+            const int slot=source->packed?side:0;
+            auto& cache=exceptional[side];
+            const auto [channels,activation,taps]=source->sideConfig[slot];
+            const bool hostFir=hostIr && irTail;
+            const size_t rawFrames=frames+(hostFir?irTail:0);
+            GpuSideBase* graph=nullptr;
+            if(size_t(source->options.batch)==count)graph=&sideAt(source,slot);
+            else{
+                if(!cache.context || cache.batch!=count){
+                    cache.context.reset();
+                    auto opts=source->options;opts.batch=int(count);opts.frames=int(rawFrames);
+                    if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
+                    else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
+                    sideAt(source,slot).copyTuningTo(*cache.context);
+                    if(taps)cache.context->setIrMode(true);
+                    cache.batch=count;
+                }
+                graph=cache.context.get();
+            }
+            const auto* w=acoustic[side].data();
+            auto& grad=gradients[side];
+            if(fused){graph->step(w,x.data(),y.data(),c.coeffs.data(),grad.data(),nullptr);continue;}
+            std::vector<float> raw(count*rawFrames),pred(count*frames),error(count*frames),dx(count*rawFrames);
+            graph->forward(w,x.data(),raw.data());
+            if(!hostFir)pred=raw;
+            std::vector<std::unique_ptr<PnamFirFft>> ffts;
+            const size_t base=graph->count();
+            if(hostFir)for(size_t i=0;i<count;++i){
+                if(fftIr){
+                    ffts.push_back(std::make_unique<PnamFirFft>(frames,irTail));
+                    ffts.back()->forward(raw.data()+i*rawFrames,w+base,pred.data()+i*frames);
+                }else cpugrad::DirectFirForward(raw.data()+i*rawFrames,w+base,irTail,frames,pred.data()+i*frames);
+            }
+            const int rc=pnam_cpu_pool_loss(irPool.get(),pred.data(),y.data(),c.coeffs.data(),count,frames,
+                spectral?irSpectralPtrs.data():nullptr,convergence,error.data());
+            if(rc!=PNAM_OK)return rc;
+            if(hostFir){
+                std::fill(grad.begin(),grad.end(),0.f);
+                std::vector<float> dh(irTail);
+                for(size_t i=0;i<count;++i){
+                    std::fill(dh.begin(),dh.end(),0.f);
+                    if(fftIr)ffts[i]->backward(error.data()+i*frames,dx.data()+i*rawFrames,dh.data());
+                    else cpugrad::DirectFirBackward(raw.data()+i*rawFrames,w+base,irTail,frames,
+                        error.data()+i*frames,dx.data()+i*rawFrames,dh.data());
+                    for(size_t j=0;j<irTail;++j)grad[base+j]+=dh[j];
+                }
+                graph->backward(w,x.data(),dx.data(),grad.data());
+            }else graph->backward(w,x.data(),error.data(),grad.data());
+        }
+        return PNAM_OK;
+    }
+    // A resident conditioner cannot consume a heterogeneous loss or a
+    // different geometry. Transfer its exact moments once, then keep the
+    // native host optimizer for the remainder of this session.
+    void leaveResident(){
+        if(!residentOptimizer)return;
+        for(int side=0;side<2;++side){
+            if(film && side!=1)continue;
+            if(!(mask&(1u<<side)))continue;
+            auto& group=groups[film?0:side];
+            auto* device=conditionerEngine(side);
+            if(device->packed)require(pnam_gpu_select_conditioner(device,side)==PNAM_OK,"resident conditioner selection");
+            const size_t base=group.sizes[0],net=group.gradient.size()-base;
+            std::vector<float> n(net),bm(2*base),nm(2*net);
+            require(pnam_gpu_resident_sync(device,group.params[0],n.data(),bm.data(),nm.data())==PNAM_OK,
+                    "native resident optimizer migration");
+            std::copy_n(bm.data(),base,group.moments[0]);std::copy_n(bm.data()+base,base,group.variances[0]);
+            size_t offset=0;
+            for(size_t j=1;j<group.sizes.size();++j){
+                const size_t len=group.sizes[j];
+                std::copy_n(n.data()+offset,len,group.params[j]);
+                std::copy_n(nm.data()+offset,len,group.moments[j]);
+                std::copy_n(nm.data()+net+offset,len,group.variances[j]);offset+=len;
+            }
+        }
+        residentOptimizer=false;
+    }
     bool joinedMse(const Capture& c,const uint32_t* positions) {
         if(!activationReuse || joinedRejected || deterministic || irTail || hostIr ||
                 !c.hostInput || frames>8192 || c.coeffs[1]!=0.f || c.coeffs[2]!=0.f ||
@@ -4607,6 +4752,7 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create_split(
         require(irTail>=0 && irTail<=8191 && (!irTail || !film) &&
                 engines[0]->options.frames>(hostIr?irTail:0),"native FIR GPU geometry");
         p->irTail=size_t(irTail);p->hostIr=hostIr!=0;p->fftIr=fftIr!=0;p->convergence=convergence!=0;
+        p->batchFloor=floor;p->batchResidual=residual!=0;p->batchWorkers=std::max(1,workers);
         p->frames=engines[0]->options.frames-(hostIr?irTail:0);
         if(p->hostIr){
             p->irPool.reset(pnam_cpu_pool_create(size_t(std::max(1,workers))));
@@ -4697,6 +4843,34 @@ PNAM_PUBLIC int pnam_host_parametric_activation_options(PnamHostParametric* p,in
     (void)p;(void)reuse;return fail("native activation reuse unavailable");
 #endif
 }
+PNAM_PUBLIC int pnam_host_parametric_batch_options(PnamHostParametric* p,float floor,int residual,int convergence,int workers){
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{require(p && workers>0,"invalid native batch options");
+        p->batchFloor=floor;p->batchResidual=residual!=0;p->convergence=convergence!=0;p->batchWorkers=workers;return PNAM_OK;});
+#else
+    (void)p;(void)floor;(void)residual;(void)convergence;(void)workers;return fail("native batch options unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_resident_active(PnamHostParametric* p){
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return p && p->residentOptimizer;
+#else
+    (void)p;return 0;
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_capture_batch(PnamHostParametric* p,size_t index,const float* input,const float* target,
+        int dynamicLoss,double floor,double levelWeight){
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{require(p && index<p->captures.size() && p->captures[index].valid && input && target &&
+        (dynamicLoss==0||dynamicLoss==PNAM_LOSS_SEGMENT_ESR||dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL) &&
+        isFinite(floor) && isFinite(levelWeight),"invalid native capture batch options");
+        auto& c=p->captures[index];c.fallbackInput=input;c.fallbackTarget=target;
+        c.dynamicLoss=dynamicLoss;c.floorDbfs=floor;c.levelWeight=levelWeight;return PNAM_OK;});
+#else
+    (void)p;(void)index;(void)input;(void)target;(void)dynamicLoss;(void)floor;(void)levelWeight;
+    return fail("native capture batch options unavailable");
+#endif
+}
 PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* p) { delete p; }
 
 PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* p, int group,
@@ -4747,6 +4921,7 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
         c.hostInput = c.hostTarget = nullptr;
         c.recordingHint = std::numeric_limits<size_t>::max();
         c.controls.assign(controls, controls+n);
+        std::copy_n(coeffs,PNAM_COEFFS,c.baseCoeffs.data());
         c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
         for (int w = 0; w < p->batch; ++w)
             std::copy_n(coeffs, PNAM_COEFFS, c.coeffs.data()+size_t(w)*PNAM_COEFFS);
@@ -4772,6 +4947,7 @@ PNAM_PUBLIC int pnam_host_parametric_capture_host(PnamHostParametric* p,size_t i
         auto& c=p->captures[index];c.hostInput=input;c.hostTarget=target;c.maxStart=maxStart;
         c.recordingHint=std::numeric_limits<size_t>::max();
         c.controls.assign(controls,controls+n);
+        std::copy_n(coeffs,PNAM_COEFFS,c.baseCoeffs.data());
         c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
         for(int w=0;w<p->batch;++w)
             std::copy_n(coeffs,PNAM_COEFFS,c.coeffs.data()+size_t(w)*PNAM_COEFFS);
@@ -4792,13 +4968,21 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         double hyperRate, double decay, double clip, int adamw) {
 #if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
     return guard([&]() -> int {
-        require(p && positions && step && count == size_t(p->batch) &&
+        require(p && positions && step && count && count <= size_t(p->batch) &&
                 capture < p->captures.size() && p->captures[capture].valid, "native parametric invalid batch");
         require(isFinite(audioRate) && isFinite(hyperRate) && isFinite(decay) && isFinite(clip),
                 "native parametric invalid optimizer settings");
         const auto started = GpuStepTiming::Clock::now();
         auto& c = p->captures[capture];
         const size_t frames=size_t(p->frames), inputFrames=frames+p->irTail+PNAM_RECEPTIVE_FIELD;
+        for(size_t i=0;i<count;++i)require(positions[i]<=c.maxStart,"native batch outside capture");
+        if(count!=p->batch || c.dynamicLoss || c.coeffs[0]!=c.baseCoeffs[0] || c.coeffs[1]!=c.baseCoeffs[1])
+            native_batch_coefficients(c.baseCoeffs.data(),c.coeffs.data(),count,p->batch,frames,c.dynamicLoss,
+                c.floorDbfs,c.levelWeight,c.hostTarget?c.hostTarget:c.fallbackTarget,positions);
+        const bool exceptional=count!=p->batch || !coeffs_homogeneous(c.coeffs.data(),int(count)) ||
+                (c.dynamicLoss && c.coeffs[4]!=0.f && p->engine->packed &&
+                !(static_cast<GpuSide<3>&>(*p->engine->sides[0]).useDeviceLevel(true) &&
+                  static_cast<GpuSide<8>&>(*p->engine->sides[1]).useDeviceLevel(true)));
         for (size_t w = 0; w < count; ++w) {
             require(positions[w] <= c.maxStart, "native parametric window outside capture");
             if(c.hostInput){
@@ -4812,6 +4996,7 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         }
         const auto startedOptimizer = GpuStepTiming::Clock::now();
         p->finishAdam();
+        if(exceptional && p->residentOptimizer)p->leaveResident();
         if(p->residentOptimizer){
             const int slots[2]={p->film?1:0,1};
             const int n=p->film?1:2;
@@ -4871,7 +5056,8 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                     c.controls.data(), p->hyperRows[side], p->acoustic[side].data());
         const auto conditioned = GpuStepTiming::Clock::now();
         int status;
-        if(p->joinedMse(c,positions))status=PNAM_OK;
+        if(exceptional)status=p->exceptionalStep(c,positions,count);
+        else if(p->joinedMse(c,positions))status=PNAM_OK;
         else if(p->split) {
             // Each context has independent command buffers. Split MR-STFT
             // combines the per-part norms before *any* gradient is finalized.
@@ -5156,7 +5342,7 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
             }
             const size_t step = firstStep + i - *skipped;
             const int rc = pnam_host_parametric_step(p, captures[i],
-                positions + i*batch, batch, step, rates[2*i], rates[2*i+1],
+                positions + i*batch, scheduled_count(positions+i*batch,batch), step, rates[2*i], rates[2*i+1],
                 decay, clip, adamw);
 
             p->prepared=false;
@@ -5213,6 +5399,7 @@ struct PnamHostCpu {
         const float* target=nullptr;
         size_t maxStart=0;
         std::vector<float> controls, coeffs;
+        std::array<float,PNAM_COEFFS> baseCoeffs{};
         int dynamicLoss=0;
         double floorDbfs=0., levelWeight=0.;
         bool valid=false;
@@ -5357,6 +5544,7 @@ PNAM_PUBLIC int pnam_host_cpu_capture_ex(PnamHostCpu* p,size_t index,const float
         if(p->captures.size()<=index)p->captures.resize(index+1);
         auto& c=p->captures[index];c.input=input;c.target=target;c.maxStart=maxStart;
         c.dynamicLoss=dynamicLoss;c.floorDbfs=floorDbfs;c.levelWeight=levelWeight;
+        std::copy_n(coeff,PNAM_COEFFS,c.baseCoeffs.data());
         if(n)c.controls.assign(controls,controls+n);
         c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
         for(int i=0;i<p->batch;++i)std::copy_n(coeff,PNAM_COEFFS,c.coeffs.data()+i*PNAM_COEFFS);
@@ -5376,7 +5564,7 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
         size_t count,size_t step,double audioRate,double hyperRate,double decay,double clip,int use_clip,int adamw) {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     return guard([&]()->int{
-        require(p && positions && step && count==size_t(p->batch) && capture<p->captures.size() &&
+        require(p && positions && step && count && count<=size_t(p->batch) && capture<p->captures.size() &&
                 p->captures[capture].valid,"invalid native CPU batch");
         auto& c=p->captures[capture];const size_t frames=size_t(p->frames);
         for(size_t i=0;i<count;++i)require(positions[i]<=c.maxStart,"native CPU window outside capture");
@@ -5389,28 +5577,8 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
             if(p->mode==1)p->hyper[side]->forwardRow(p->groups[side].data(),c.controls.data(),
                          p->hyperRows[side],p->weights[side].data());
             else std::copy_n(p->groups[side].data(),p->acousticCount(side),p->weights[side].data());
-        if(c.dynamicLoss){
-            // Segment ESR and level loss depend on the exact windows in
-            // this batch, not on the capture-wide normalization.
-            const double floorPower=std::pow(10.,c.floorDbfs/10.);
-            std::vector<double> power(count,0.);
-            size_t eligible=0;
-            for(size_t i=0;i<count;++i){
-                const float* y=c.target+positions[i];
-                for(size_t j=0;j<frames;++j)power[i]+=double(y[j])*y[j];
-                if(power[i]+(c.dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL?1e-14*frames:0.)>=floorPower*frames)++eligible;
-            }
-            const double divisor=double(std::max(size_t(1),eligible));
-            for(size_t i=0;i<count;++i){
-                float* co=c.coeffs.data()+i*PNAM_COEFFS;
-                if(c.dynamicLoss==PNAM_LOSS_SEGMENT_ESR)
-                    co[0]=power[i]>=floorPower*frames?float(2./(power[i]+1e-12)/divisor):0.f;
-                else {
-                    co[4]=power[i]+1e-14*frames>=floorPower*frames?float(c.levelWeight*20./(3.*std::log(10.)*frames*divisor)):0.f;
-                    co[5]=float(10.*std::log10(power[i]/frames+2e-14));
-                }
-            }
-        }
+        native_batch_coefficients(c.baseCoeffs.data(),c.coeffs.data(),count,size_t(p->batch),frames,
+            c.dynamicLoss,c.floorDbfs,c.levelWeight,c.target,positions);
         const bool mse=!p->irTail && !p->deterministic && !c.dynamicLoss && c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
         struct Windows{size_t first,second,n;};
         std::vector<Windows> windows;
@@ -5602,7 +5770,7 @@ PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCp
                 if (cpu) {
                     do {
                         const size_t i=done+completed;
-                        const int rc=pnam_host_cpu_step(cpu,captures[i],positions+i*batch,batch,
+                        const int rc=pnam_host_cpu_step(cpu,captures[i],positions+i*batch,scheduled_count(positions+i*batch,batch),
                             step+completed-skipped,rates[2*i],rates[2*i+1],decay,clip,use_clip,adamw);
                         if(rc==PNAM_ERR_NONFINITE)++skipped;
                         else if(rc!=PNAM_OK)return rc;
