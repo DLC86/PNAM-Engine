@@ -144,8 +144,13 @@ bounded blocks for pause/stop polling. The CPU session combines the native
 conditioner, cpugrad window graphs, MSE/segment ESR/dual-file ESR with optional
 level loss, MRSTFT and grouped
 Adam/AdamW. The host retains dataset I/O, progress, validation, checkpoint
-serialization, export, and compatibility callbacks for ineligible paths (for
-example deterministic/legacy arithmetic, trainable IR FFT and other
-unsupported option combinations). These callbacks must not advance Adam
+serialization, export, and compatibility callbacks for ineligible paths.
+Native sessions support deterministic CPU and separate GPU contexts, static
+trainable FIR (direct or FFT, including GPU A2 + host FIR), and the GPU
+conditioner, resident parameter optimizer, Adam, asynchronous Adam and
+batch prefetch where compatible. Native FIR performs both convolution and
+adjoints using cached FFT geometry, without calling Python for each window.
+Partial batches, legacy arithmetic and other unsupported combinations may
+still use compatibility callbacks. These callbacks must not advance Adam
 on a rejected update. The ABI also exposes native CPU loss/MSE dispatch and
 grouped optimizers for those compatible fallback operations.

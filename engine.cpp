@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <tuple>
 #include <cmath>
@@ -1859,6 +1860,7 @@ struct GpuSideBase {
     virtual size_t count() const = 0;       // incl. IR tail
     virtual int channels() const = 0;
     virtual void tuning(bool uniform, uint32_t maxSums) = 0;
+    virtual void copyTuningTo(GpuSideBase& destination) const = 0;
     virtual void profile(bool enabled) = 0;
     virtual double weightGradUs() const = 0;
     virtual const char* kernelTime(size_t index, double* us, size_t* count) const = 0;
@@ -2035,7 +2037,16 @@ struct GpuSide : GpuSideBase {
 
     size_t count() const override { return weightCount + irTail; }
     int channels() const override { return C; }
+    bool selectedUniform=false;
+    uint32_t selectedMaxSums=0;
+    unsigned selectedArithmetic=0;
+    void copyTuningTo(GpuSideBase& destination) const override {
+        destination.tuning(selectedUniform,selectedMaxSums);
+        if(selectedArithmetic)destination.setArithmetic(selectedArithmetic);
+        destination.setStepOptions(deviceLevel,!options.disable_recording_reuse);
+    }
     void tuning(bool uniform, uint32_t maxSums) override {
+        selectedUniform=uniform;selectedMaxSums=maxSums;
         validationRecordingValid = false;
         stepRecordingValid = false; packedValid = false;
         context.SetUniformWeights(uniform);
@@ -2365,6 +2376,7 @@ struct GpuSide : GpuSideBase {
         validationRecordingValid = false;
         require(mode <= 3 && (arithmeticModes() & (1u << mode)), "GPU arithmetic mode unavailable");
         context.SetPackedArithmetic(mode);
+        selectedArithmetic=mode;
         stepRecordingValid = false; packedValid = false;
     }
     void setIrMode(bool enabled) override {
@@ -4235,6 +4247,89 @@ PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* gl
 /* Native host-side parametric training session. Shared parameter/moment
  * buffers may be native-owned; their views remain authoritative for host
  * validation and checkpoints. Temporary weights and gradients live here. */
+// Reusable linear-convolution FFT for trainable IR. The acoustic signal and
+// filter transforms are shared by both adjoints. Padding prevents circular aliasing.
+struct PnamFirFft {
+    size_t frames, tail, n=1;
+    std::vector<std::complex<double>> signal, filter, error, work, roots;
+    std::vector<size_t> reverse;
+    std::vector<float> raw, weights;
+    bool valid=false, direct=false;
+    PnamFirFft(size_t f,size_t t):frames(f),tail(t) {
+        while(n<frames+2*tail)n*=2;
+        signal.resize(n);filter.resize(n);error.resize(n);work.resize(n);
+        roots.resize(n/2);reverse.resize(n);
+        constexpr double pi=3.14159265358979323846;
+        for(size_t k=0;k<n/2;++k)roots[k]=std::polar(1.,-2*pi*double(k)/double(n));
+        for(size_t i=1,j=0;i<n;++i){
+            size_t bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;reverse[i]=j;
+        }
+        raw.resize(frames+tail);weights.resize(tail);
+    }
+    void transform(std::vector<std::complex<double>>& a,bool inverse) const {
+        for(size_t i=1;i<n;++i)if(i<reverse[i])std::swap(a[i],a[reverse[i]]);
+        for(size_t len=2;len<=n;len<<=1){
+            const size_t stride=n/len;
+            for(size_t i=0;i<n;i+=len)for(size_t k=0;k<len/2;++k){
+                const auto w=inverse?std::conj(roots[k*stride]):roots[k*stride];
+                const auto u=a[i+k],v=a[i+k+len/2]*w;
+                a[i+k]=u+v;a[i+k+len/2]=u-v;
+            }
+        }
+        if(inverse)for(auto& v:a)v/=double(n);
+    }
+    void forward(const float* x,const float* w,float* out) {
+        std::copy_n(x,raw.size(),raw.data());std::copy_n(w,tail,weights.data());
+        direct=count_nonfinite(x,raw.size()) || count_nonfinite(w,tail);
+        if(direct)cpugrad::DirectFirForward(x,w,tail,frames,out);
+        else {
+            std::fill(signal.begin(),signal.end(),std::complex<double>{});
+            std::fill(filter.begin(),filter.end(),std::complex<double>{});
+            for(size_t i=0;i<raw.size();++i)signal[i]=x[i];
+            filter[0]=1.;for(size_t i=0;i<tail;++i)filter[i+1]=w[i];
+            transform(signal,false);transform(filter,false);
+            for(size_t i=0;i<n;++i)work[i]=signal[i]*filter[i];
+            transform(work,true);
+            for(size_t i=0;i<frames;++i)out[i]=float(work[i+tail].real());
+        }
+        valid=true;
+    }
+    void backward(const float* grad,float* dx,float* dh) {
+        require(valid,"trainable IR FFT backward requires forward");
+        if(direct || count_nonfinite(grad,frames)) {
+            std::fill_n(dh,tail,0.f);
+            cpugrad::DirectFirBackward(raw.data(),weights.data(),tail,frames,grad,dx,dh);
+            return;
+        }
+        std::fill(error.begin(),error.end(),std::complex<double>{});
+        for(size_t i=0;i<frames;++i)error[i]=grad[i];
+        transform(error,false);
+        for(size_t i=0;i<n;++i)work[i]=error[i]*std::conj(filter[i]);
+        transform(work,true);
+        for(size_t i=0;i<tail;++i)dx[i]=float(work[n-tail+i].real());
+        for(size_t i=0;i<frames;++i)dx[tail+i]=float(work[i].real());
+        for(size_t i=0;i<n;++i)work[i]=signal[i]*std::conj(error[i]);
+        transform(work,true);
+        for(size_t i=0;i<tail;++i)dh[i]=float(work[tail-1-i].real());
+    }
+};
+extern "C" {
+PNAM_PUBLIC PnamFirFft* pnam_fir_fft_create(size_t frames,size_t taps) {
+    try {
+        g_error.clear();
+        require(frames && frames<=1048576 && taps>=2 && taps<=8192,"invalid trainable IR FFT geometry");
+        return new PnamFirFft(frames,taps-1);
+    } catch(const std::exception& e){g_error=e.what();return nullptr;}
+}
+PNAM_PUBLIC void pnam_fir_fft_destroy(PnamFirFft* p){delete p;}
+PNAM_PUBLIC int pnam_fir_fft_forward(PnamFirFft* p,const float* x,const float* w,float* out){
+    return guard([&]{require(p&&x&&w&&out,"invalid trainable IR FFT operands");p->forward(x,w,out);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_fir_fft_backward(PnamFirFft* p,const float* grad,float* dx,float* dh){
+    return guard([&]{require(p&&grad&&dx&&dh,"invalid trainable IR FFT adjoint");p->backward(grad,dx,dh);return PNAM_OK;});
+}
+}
+
 struct PnamTrainingGroup {
     std::vector<float*> params, moments, variances;
     std::vector<size_t> sizes;
@@ -4287,6 +4382,61 @@ struct PnamHostParametric {
 #ifndef PNAM_CPUGRAD_NO_GPU
     PnamGpuEngine* engine = nullptr;
     unsigned mask = 0;
+    size_t batch=0,frames=0;
+    bool deterministic=false,wide=false,split=false;
+    size_t irTail=0;
+    bool hostIr=false,fftIr=false,convergence=true,activationReuse=false,joinedRejected=false;
+    struct Joined { size_t batch=0;std::unique_ptr<GpuSideBase> context; };
+    Joined joined[2][2];
+    std::unique_ptr<PnamCpuPool,decltype(&pnam_cpu_pool_destroy)> irPool{nullptr,pnam_cpu_pool_destroy};
+    std::vector<std::unique_ptr<PnamSpectral,decltype(&mrstft_destroy)>> irSpectral;
+    std::vector<PnamSpectral*> irSpectralPtrs;
+    std::vector<float> irPred[2],irErrors[2];
+    struct Part {
+        PnamGpuEngine* engine=nullptr;
+        size_t offset=0, batch=0;
+        int side=0,nativeSide=0;
+        std::array<float,6> norms{};
+        std::vector<float> grad,raw,rawGrad;
+        std::vector<std::unique_ptr<PnamFirFft>> fir;
+    };
+    std::vector<Part> parts;
+    PnamGpuEngine* conditionerEngine(int side) const {
+        if(split)for(const auto& part:parts)if(part.side==side)return part.engine;
+        return engine;
+    }
+    bool residentOptimizer = false, deviceConditioner = false, deviceAdam = false;
+    bool asyncAdam = false, adamPending = false, scheduled = false;
+    bool hostPrefetch=false,devicePrefetch=false,prepared=false;
+    int prefetchSlot=-1;
+    struct Prepared {
+        std::vector<float> x,y;
+        std::vector<PnamGpuEngine*> uploaded;
+        int slot=0;
+    };
+    void releasePrepared(Prepared& b) {
+        for(auto* e:b.uploaded)pnam_gpu_release_prefetch(e,0,b.slot);
+        b.uploaded.clear();
+    }
+    Prepared prepare(size_t capture,const uint32_t* positions,int slot) {
+        Prepared result;result.slot=slot;
+        const auto& c=captures.at(capture);
+        if(!c.hostInput)return result;
+        const size_t in=frames+irTail+PNAM_RECEPTIVE_FIELD;
+        result.x.resize(batch*in);result.y.resize(batch*frames);
+        for(size_t w=0;w<batch;++w){
+            require(positions[w]<=c.maxStart,"native prefetch outside capture");
+            std::copy_n(c.hostInput+positions[w],in,result.x.data()+w*in);
+            std::copy_n(c.hostTarget+positions[w],frames,result.y.data()+w*frames);
+        }
+        if(devicePrefetch && split && !hostIr)for(auto& part:parts){
+            if(pnam_gpu_prefetch(part.engine,0,slot,result.x.data()+part.offset*in,
+                    result.y.data()+part.offset*frames)>0)result.uploaded.push_back(part.engine);
+        }
+        return result;
+    }
+    std::vector<float> optimizerWeights, optimizerGradients, optimizerScales;
+    std::vector<float> filmAcoustic, filmGradient;
     std::unique_ptr<PnamHyper> hyper[2];
     std::unique_ptr<PnamFilm> film;
     PnamTrainingGroup groups[2];
@@ -4312,6 +4462,80 @@ struct PnamHostParametric {
     std::vector<uint8_t> baseRate;
     std::vector<float> adamScratch;
     std::array<double, 6> times{};
+    bool joinedMse(const Capture& c,const uint32_t* positions) {
+        if(!activationReuse || joinedRejected || deterministic || irTail || hostIr ||
+                !c.hostInput || frames>8192 || c.coeffs[1]!=0.f || c.coeffs[2]!=0.f ||
+                c.coeffs[3]!=0.f || c.coeffs[4]!=0.f)return false;
+        if(split){
+            size_t n[2]{};for(const auto& part:parts)++n[part.side];
+            if(n[0]>1 || n[1]>1)return false;
+        }
+        std::unordered_map<uint32_t,size_t> byPosition;
+        for(size_t i=0;i<batch;++i)byPosition[positions[i]]=i;
+        std::vector<uint8_t> used(batch);
+        std::vector<size_t> paired,solo;
+        for(size_t i=0;i<batch;++i){
+            if(used[i])continue;
+            const auto next=uint64_t(positions[i])+frames;
+            const auto it=next<=std::numeric_limits<uint32_t>::max()?byPosition.find(uint32_t(next)):byPosition.end();
+            if(it!=byPosition.end() && it->second!=i && !used[it->second]){
+                paired.push_back(i);used[it->second]=1;
+            }else solo.push_back(i);
+            used[i]=1;
+        }
+        if(paired.empty())return false;
+        const std::vector<size_t>* groups[2]={&paired,&solo};
+        try{
+            for(int side=0;side<2;++side)if(mask&(1u<<side)){
+                auto* source=conditionerEngine(side);
+                const int slot=source->packed?side:0;
+                const auto [channels,activation,taps]=source->sideConfig[slot];
+                require(!taps,"joined FIR unavailable");
+                auto& gradient=gradients[side];
+                std::fill(gradient.begin(),gradient.end(),0.f);
+                std::vector<float> partial(gradient.size());
+                for(int g=0;g<2;++g){
+                    const size_t n=groups[g]->size();if(!n)continue;
+                    const size_t f=(g==0?2:1)*frames, in=f+PNAM_RECEPTIVE_FIELD;
+                    auto& cache=joined[side][g];
+                    if(!cache.context || cache.batch!=n){
+                        cache.context.reset();
+                        auto opts=source->options;opts.batch=int(n);opts.frames=int(f);
+                        if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
+                        else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(n),source->sideHeadScale[slot],activation,0);
+                        sideAt(source,slot).copyTuningTo(*cache.context);
+                        cache.batch=n;
+                    }
+                    std::vector<float> x(n*in),y(n*f),co(n*PNAM_COEFFS);
+                    for(size_t j=0;j<n;++j){
+                        const auto i=(*groups[g])[j];
+                        std::copy_n(c.hostInput+positions[i],in,x.data()+j*in);
+                        std::copy_n(c.hostTarget+positions[i],f,y.data()+j*f);
+                        std::copy_n(c.coeffs.data()+i*PNAM_COEFFS,PNAM_COEFFS,co.data()+j*PNAM_COEFFS);
+                    }
+                    cache.context->step(acoustic[side].data(),x.data(),y.data(),co.data(),partial.data(),nullptr);
+                    for(size_t j=0;j<gradient.size();++j)gradient[j]+=partial[j];
+                }
+            }
+            return true;
+        }catch(const std::exception&){
+            joinedRejected=true;
+            for(auto& side:joined)for(auto& shape:side)shape.context.reset();
+            // The original full-batch graph is still valid. No optimizer
+            // update occurred, so it is safe to retry the acoustic step.
+            return false;
+        }
+    }
+    void finishAdam() {
+        if (!adamPending) return;
+        require(pnam_gpu_adam_finish(engine, optimizerWeights.data()) == PNAM_OK,
+                "native async GPU Adam finish failed");
+        size_t offset=0;
+        for(size_t j=0;j<sizes.size();++j){
+            std::copy_n(optimizerWeights.data()+offset,sizes[j],params[j]); offset+=sizes[j];
+        }
+        adamPending=false;
+    }
     void bindOptimizer() {
         params.clear(); moments.clear(); variances.clear(); gradPtrs.clear();
         sizes.clear(); rates.clear(); baseRate.clear();
@@ -4343,7 +4567,7 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
         require(film ? (!lite && !full) : ((bool(lite) == bool(mask&1)) && (bool(full) == bool(mask&2))),
                 "native parametric conditioner layout");
         auto p = std::make_unique<PnamHostParametric>();
-        p->engine = e; p->mask = mask;
+        p->engine = e; p->mask = mask;p->batch=e->options.batch;p->frames=e->options.frames;
         if (film) {
             p->film = std::make_unique<PnamFilm>(*film);
             p->film->mlp.eigen = true;
@@ -4365,6 +4589,112 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
 #else
     (void)e; (void)lite; (void)full; (void)film; (void)mask;
     fail("native host parametric step unavailable"); return nullptr;
+#endif
+}
+PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create_split(
+        PnamGpuEngine* const* engines,const int* sides,size_t n,size_t batch,
+        const PnamHyper* lite,const PnamHyper* full,const PnamFilm* film,unsigned mask,int wide,
+        int irTail,int hostIr,int fftIr,float floor,int residual,int convergence,int workers) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    try{
+        g_error.clear();
+        require(engines && sides && n && n<=512 && batch && mask && mask<=3 && engines[0],
+                "invalid native separate GPU session");
+        require(film ? (!lite && !full) : ((bool(lite)==bool(mask&1)) && (bool(full)==bool(mask&2))),
+                "invalid native split conditioner layout");
+        auto p=std::make_unique<PnamHostParametric>();
+        p->engine=engines[0];p->split=true;p->batch=batch;p->mask=mask;
+        require(irTail>=0 && irTail<=8191 && (!irTail || !film) &&
+                engines[0]->options.frames>(hostIr?irTail:0),"native FIR GPU geometry");
+        p->irTail=size_t(irTail);p->hostIr=hostIr!=0;p->fftIr=fftIr!=0;p->convergence=convergence!=0;
+        p->frames=engines[0]->options.frames-(hostIr?irTail:0);
+        if(p->hostIr){
+            p->irPool.reset(pnam_cpu_pool_create(size_t(std::max(1,workers))));
+            require(bool(p->irPool),"native GPU FIR loss pool");
+            if(p->frames>1024)for(size_t i=0;i<batch;++i){
+                auto* state=mrstft_create_floor(int(p->frames),0,floor);
+                require(state,"native GPU FIR spectral state");
+                p->irSpectral.emplace_back(state,mrstft_destroy);
+                require(!residual || mrstft_enable_residual(state)==PNAM_OK,"native GPU FIR residual state");
+                p->irSpectralPtrs.push_back(state);
+            }
+        }
+        p->deterministic=engines[0]->options.deterministic;p->wide=wide;
+        if(film){
+            p->film=std::make_unique<PnamFilm>(*film);p->film->mlp.eigen=!p->deterministic;
+        }else{
+            if(lite){p->hyper[0]=std::make_unique<PnamHyper>(*lite);p->hyper[0]->mlp.eigen=!p->deterministic;}
+            if(full){p->hyper[1]=std::make_unique<PnamHyper>(*full);p->hyper[1]->mlp.eigen=!p->deterministic;}
+        }
+        size_t offset[2]{};
+        for(size_t i=0;i<n;++i){
+            auto* e=engines[i];const int side=sides[i];
+            require(e && side>=0 && side<=1 && (mask&(1u<<side)) && (!e->packed || hostIr) && !e->sides.empty()
+                && size_t(e->options.frames)==p->frames+(p->hostIr?p->irTail:0) && size_t(e->options.batch)<=batch-offset[side],
+                "native split geometry mismatch");
+            for(size_t j=0;j<i;++j)require(engines[j]!=e || (hostIr && e->packed && sides[j]!=side),"duplicate native split GPU context");
+            const int nativeSide=e->packed?side:0;
+            const size_t count=sideAt(e,nativeSide).count();
+            const size_t expected=film?(side?film->fullCount:film->liteCount):p->hyper[side]->count;
+            require(count+(p->hostIr?p->irTail:0)==expected,"native split acoustic shape mismatch");
+            PnamHostParametric::Part part;part.engine=e;part.side=side;part.nativeSide=nativeSide;part.offset=offset[side];
+            part.batch=e->options.batch;part.grad.resize(expected);
+            if(p->hostIr){
+                part.raw.resize(part.batch*(p->frames+p->irTail));part.rawGrad.resize(part.raw.size());
+                if(p->fftIr && p->irTail)for(size_t w=0;w<part.batch;++w)
+                    part.fir.push_back(std::make_unique<PnamFirFft>(p->frames,p->irTail));
+                p->irPred[side].resize(batch*p->frames);p->irErrors[side].resize(batch*p->frames);
+            }
+            p->parts.push_back(std::move(part));offset[side]+=e->options.batch;
+            p->acoustic[side].resize(expected);p->gradients[side].resize(expected);
+        }
+        for(int side=0;side<2;++side)require(offset[side]==((mask&(1u<<side))?batch:0),"native split batch size mismatch");
+        p->offsets.resize(batch*2);p->sampledPositions.resize(batch);
+        return p.release();
+    }catch(const std::exception& e){g_error=e.what();return nullptr;}
+#else
+    (void)engines;(void)sides;(void)n;(void)batch;(void)lite;(void)full;(void)film;(void)mask;(void)wide;
+    (void)irTail;(void)hostIr;(void)fftIr;(void)floor;(void)residual;(void)convergence;(void)workers;
+    fail("native split GPU session unavailable");return nullptr;
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_options(PnamHostParametric* p,int resident,int conditioner,int adam,int async) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{
+        require(p && (!(resident || conditioner) || p->mask==3)
+                && (!adam || bool(p->engine->gpuAdam)) && (!async || adam),
+                "native GPU training options unavailable");
+        p->residentOptimizer=resident!=0;p->deviceConditioner=conditioner!=0;
+        p->deviceAdam=adam!=0;p->asyncAdam=async!=0;
+        if(p->film && p->deviceConditioner){
+            p->filmAcoustic.resize(p->film->fullCount);
+            p->filmGradient.resize(p->film->fullCount);
+        }
+        if(p->deviceAdam){
+            const size_t total=std::accumulate(p->sizes.begin(),p->sizes.end(),size_t(0));
+            p->optimizerWeights.resize(total);p->optimizerGradients.resize(total);
+            p->optimizerScales.resize(p->sizes.size());
+        }
+        return PNAM_OK;
+    });
+#else
+    (void)p;(void)resident;(void)conditioner;(void)adam;(void)async;
+    return fail("native GPU training options unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_prefetch_options(PnamHostParametric* p,int host,int device){
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{require(p && (!device || (host && p->split)),"invalid native prefetch options");
+        p->hostPrefetch=host!=0;p->devicePrefetch=device!=0;return PNAM_OK;});
+#else
+    (void)p;(void)host;(void)device;return fail("native prefetch unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_activation_options(PnamHostParametric* p,int reuse){
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]{require(p,"invalid native activation reuse session");p->activationReuse=reuse!=0;return PNAM_OK;});
+#else
+    (void)p;(void)reuse;return fail("native activation reuse unavailable");
 #endif
 }
 PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* p) { delete p; }
@@ -4404,11 +4734,11 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
         size_t controlCount, const float* coeffs) {
 #if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
     return guard([&] {
-        require(p && controls && coeffs && index < (1u<<20), "invalid native parametric capture");
+        require(p && !p->hostIr && !p->irTail && controls && coeffs && index < (1u<<20), "invalid native parametric capture");
         const size_t n = p->film ? p->film->mlp.inputCount() : p->hyper[(p->mask&1) ? 0 : 1]->mlp.inputCount();
         require(controlCount == n && coeffs_valid(coeffs, 1) && coeffs[4] == 0.f,
                 "native parametric capture coefficients or controls");
-        require(coeffs[3] == 0.f || p->engine->options.frames > 1024, "MR-STFT requires frames > 1024");
+        require(coeffs[3] == 0.f || p->frames > 1024, "MR-STFT requires frames > 1024");
         require(uint64_t(input)+maxStart <= UINT32_MAX &&
                 uint64_t(target)+maxStart+PNAM_RECEPTIVE_FIELD <= UINT32_MAX, "native capture offset overflow");
         if (p->captures.size() <= index) p->captures.resize(index+1);
@@ -4417,8 +4747,8 @@ PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index
         c.hostInput = c.hostTarget = nullptr;
         c.recordingHint = std::numeric_limits<size_t>::max();
         c.controls.assign(controls, controls+n);
-        c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
-        for (int w = 0; w < p->engine->options.batch; ++w)
+        c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
+        for (int w = 0; w < p->batch; ++w)
             std::copy_n(coeffs, PNAM_COEFFS, c.coeffs.data()+size_t(w)*PNAM_COEFFS);
         c.valid = true; return PNAM_OK;
     });
@@ -4437,17 +4767,17 @@ PNAM_PUBLIC int pnam_host_parametric_capture_host(PnamHostParametric* p,size_t i
         const size_t n=p->film?p->film->mlp.inputCount():p->hyper[(p->mask&1)?0:1]->mlp.inputCount();
         require(controlCount==n && coeffs_valid(coeffs,1) && coeffs[4]==0.f,
                 "native streamed capture coefficients or controls");
-        require(coeffs[3]==0.f || p->engine->options.frames>1024,"MR-STFT requires frames > 1024");
+        require(coeffs[3]==0.f || p->frames>1024,"MR-STFT requires frames > 1024");
         if(p->captures.size()<=index)p->captures.resize(index+1);
         auto& c=p->captures[index];c.hostInput=input;c.hostTarget=target;c.maxStart=maxStart;
         c.recordingHint=std::numeric_limits<size_t>::max();
         c.controls.assign(controls,controls+n);
-        c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
-        for(int w=0;w<p->engine->options.batch;++w)
+        c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
+        for(int w=0;w<p->batch;++w)
             std::copy_n(coeffs,PNAM_COEFFS,c.coeffs.data()+size_t(w)*PNAM_COEFFS);
         c.valid=true;
-        const size_t frames=size_t(p->engine->options.frames),batch=size_t(p->engine->options.batch);
-        p->streamedInput.resize(batch*(frames+PNAM_RECEPTIVE_FIELD));
+        const size_t frames=size_t(p->frames),batch=size_t(p->batch);
+        p->streamedInput.resize(batch*(frames+p->irTail+PNAM_RECEPTIVE_FIELD));
         p->streamedTarget.resize(batch*frames);
         return PNAM_OK;
     });
@@ -4462,16 +4792,17 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         double hyperRate, double decay, double clip, int adamw) {
 #if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
     return guard([&]() -> int {
-        require(p && positions && step && count == size_t(p->engine->options.batch) &&
+        require(p && positions && step && count == size_t(p->batch) &&
                 capture < p->captures.size() && p->captures[capture].valid, "native parametric invalid batch");
         require(isFinite(audioRate) && isFinite(hyperRate) && isFinite(decay) && isFinite(clip),
                 "native parametric invalid optimizer settings");
         const auto started = GpuStepTiming::Clock::now();
         auto& c = p->captures[capture];
-        const size_t frames=size_t(p->engine->options.frames), inputFrames=frames+PNAM_RECEPTIVE_FIELD;
+        const size_t frames=size_t(p->frames), inputFrames=frames+p->irTail+PNAM_RECEPTIVE_FIELD;
         for (size_t w = 0; w < count; ++w) {
             require(positions[w] <= c.maxStart, "native parametric window outside capture");
             if(c.hostInput){
+                if(p->prepared)continue;
                 std::copy_n(c.hostInput+positions[w],inputFrames,p->streamedInput.data()+w*inputFrames);
                 std::copy_n(c.hostTarget+positions[w],frames,p->streamedTarget.data()+w*frames);
             } else {
@@ -4479,13 +4810,58 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 p->offsets[2*w+1] = c.target + positions[w] + PNAM_RECEPTIVE_FIELD;
             }
         }
+        const auto startedOptimizer = GpuStepTiming::Clock::now();
+        p->finishAdam();
+        if(p->residentOptimizer){
+            const int slots[2]={p->film?1:0,1};
+            const int n=p->film?1:2;
+            double norm=0.;
+            for(int i=0;i<n;++i){
+                auto* device=p->conditionerEngine(slots[i]);
+                int rc=device->packed?pnam_gpu_select_conditioner(device,slots[i]):PNAM_OK;if(rc!=PNAM_OK)return rc;
+                double sq=0.;
+                rc=pnam_gpu_resident_prepare(device,c.controls.data(),
+                    c.hostInput?p->streamedInput.data():nullptr,c.hostInput?p->streamedTarget.data():nullptr,
+                    c.coeffs.data(),c.hostInput?nullptr:p->offsets.data(),&sq);
+                if(rc!=PNAM_OK)return rc;
+                norm+=sq;
+            }
+            if(!isFinite(norm))return PNAM_ERR_NONFINITE;
+            const float scale=float(clip>0.?std::min(1.,clip/(std::sqrt(norm)+1e-6)):1.);
+            for(int i=0;i<n;++i){
+                auto* device=p->conditionerEngine(slots[i]);
+                int rc=device->packed?pnam_gpu_select_conditioner(device,slots[i]):PNAM_OK;if(rc!=PNAM_OK)return rc;
+                rc=pnam_gpu_resident_update(device,step,float(audioRate),float(hyperRate),float(decay),scale,adamw);
+                if(rc!=PNAM_OK)return rc;
+            }
+            p->times[0]+=1;
+            p->times[1]+=GpuStepTiming::ms(started,startedOptimizer);
+            p->times[3]+=GpuStepTiming::ms(startedOptimizer,GpuStepTiming::Clock::now());
+            return PNAM_OK;
+        }
         for (int side = 0; side < 2; ++side)
             if (p->film ? side == 0 : bool(p->hyper[side])) {
                 require(p->groups[side].bound, "native parametric group unbound");
                 p->groups[side].gather();
             }
         const auto prepared = GpuStepTiming::Clock::now();
-        if (p->film)
+        if(p->deviceConditioner) {
+            for(int side=0;side<2;++side){
+                if(p->film && side!=1)continue;
+                if(!(p->mask&(1u<<side)))continue;
+                auto& group=p->groups[p->film?0:side];
+                const size_t base=p->film?p->film->fullCount:p->hyper[side]->count;
+                auto* device=p->conditionerEngine(side);
+                int rc=device->packed?pnam_gpu_select_conditioner(device,side):PNAM_OK;if(rc!=PNAM_OK)return rc;
+                rc=pnam_gpu_conditioner_forward(device,group.data(),group.data()+base,c.controls.data(),
+                    p->film?p->filmAcoustic.data():p->acoustic[side].data());
+                if(rc!=PNAM_OK)return rc;
+                if(p->film){
+                    std::copy(p->filmAcoustic.begin(),p->filmAcoustic.end(),p->acoustic[1].begin());
+                    for(size_t k=0;k<p->film->liteIndex.size();++k)p->acoustic[0][k]=p->filmAcoustic[p->film->liteIndex[k]];
+                }
+            }
+        } else if (p->film)
             p->film->forwardRow(p->groups[0].data(), c.controls.data(), p->filmRow,
                                 p->acoustic[0].empty() ? nullptr : p->acoustic[0].data(),
                                 p->acoustic[1].empty() ? nullptr : p->acoustic[1].data());
@@ -4495,7 +4871,98 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                     c.controls.data(), p->hyperRows[side], p->acoustic[side].data());
         const auto conditioned = GpuStepTiming::Clock::now();
         int status;
-        if (p->mask == 3)
+        if(p->joinedMse(c,positions))status=PNAM_OK;
+        else if(p->split) {
+            // Each context has independent command buffers. Split MR-STFT
+            // combines the per-part norms before *any* gradient is finalized.
+            const auto execute=[&](auto fn)->int{
+                if(p->deterministic || p->parts.size()==1 || p->engine->packed){
+                    for(auto& part:p->parts){const int rc=fn(part);if(rc!=PNAM_OK)return rc;}
+                    return PNAM_OK;
+                }
+                std::vector<std::future<int>> jobs;
+                for(auto& part:p->parts)jobs.push_back(std::async(std::launch::async,[&fn,ptr=&part]{return fn(*ptr);}));
+                int result=PNAM_OK;
+                for(auto& job:jobs){const int rc=job.get();if(rc!=PNAM_OK && result==PNAM_OK)result=rc;}
+                if(result!=PNAM_OK)fail("native split GPU part failed",result);
+                return result;
+            };
+            size_t partsPerSide[2]{};
+            for(auto& part:p->parts)++partsPerSide[part.side];
+            const bool spectral=c.coeffs[3]!=0.f;
+            if(p->hostIr){
+                require(c.hostInput,"native host FIR requires streamed audio");
+                const size_t rawFrames=frames+p->irTail;
+                status=execute([&](auto& part)->int{
+                    const size_t base=sideAt(part.engine,part.nativeSide).count();
+                    const auto* w=p->acoustic[part.side].data();
+                    const auto* x=p->streamedInput.data()+part.offset*inputFrames;
+                    const int rc=pnam_gpu_forward(part.engine,part.nativeSide,w,x,nullptr,part.raw.data(),nullptr);
+                    if(rc!=PNAM_OK)return rc;
+                    for(size_t j=0;j<part.batch;++j){
+                        auto* out=p->irPred[part.side].data()+(part.offset+j)*frames;
+                        const auto* raw=part.raw.data()+j*rawFrames;
+                        if(!p->irTail)std::copy_n(raw,frames,out);
+                        else if(p->fftIr)part.fir[j]->forward(raw,w+base,out);
+                        else cpugrad::DirectFirForward(raw,w+base,p->irTail,frames,out);
+                    }
+                    return PNAM_OK;
+                });
+                if(status!=PNAM_OK)return status;
+                for(int side=0;side<2;++side)if(p->mask&(1u<<side)){
+                    status=pnam_cpu_pool_loss(p->irPool.get(),p->irPred[side].data(),p->streamedTarget.data(),
+                        c.coeffs.data(),count,frames,spectral?p->irSpectralPtrs.data():nullptr,p->convergence,p->irErrors[side].data());
+                    if(status!=PNAM_OK)return status;
+                }
+                status=execute([&](auto& part)->int{
+                    const size_t base=sideAt(part.engine,part.nativeSide).count();
+                    const auto* w=p->acoustic[part.side].data();
+                    auto* tailGrad=part.grad.data()+base;
+                    std::fill_n(tailGrad,p->irTail,0.f);
+                    std::vector<float> dh(p->irTail);
+                    for(size_t j=0;j<part.batch;++j){
+                        const auto* error=p->irErrors[part.side].data()+(part.offset+j)*frames;
+                        auto* dx=part.rawGrad.data()+j*rawFrames;
+                        if(!p->irTail)std::copy_n(error,frames,dx);
+                        else if(p->fftIr)part.fir[j]->backward(error,dx,dh.data());
+                        else{
+                            std::fill(dh.begin(),dh.end(),0.f);
+                            cpugrad::DirectFirBackward(part.raw.data()+j*rawFrames,w+base,p->irTail,frames,error,dx,dh.data());
+                        }
+                        for(size_t k=0;k<p->irTail;++k)tailGrad[k]+=dh[k];
+                    }
+                    return pnam_gpu_backward(part.engine,part.nativeSide,part.rawGrad.data(),part.grad.data());
+                });
+                if(status!=PNAM_OK)return status;
+            }else{
+            status=execute([&](auto& part){
+                const auto* w=p->acoustic[part.side].data();
+                const auto* x=c.hostInput?p->streamedInput.data()+part.offset*inputFrames:nullptr;
+                const auto* y=c.hostInput?p->streamedTarget.data()+part.offset*frames:nullptr;
+                const auto* offsets=c.hostInput?nullptr:p->offsets.data()+2*part.offset;
+                const auto* co=c.coeffs.data()+PNAM_COEFFS*part.offset;
+                if(spectral && partsPerSide[part.side]>1)
+                    return offsets?pnam_gpu_step_begin_resident(part.engine,0,w,offsets,co,int(count),part.norms.data()):
+                        pnam_gpu_step_begin(part.engine,0,w,x,y,co,int(count),part.norms.data());
+                return offsets?pnam_gpu_step_resident(part.engine,0,w,offsets,co,part.grad.data()):
+                    pnam_gpu_step(part.engine,0,w,x,y,co,part.grad.data(),nullptr);
+            });
+            if(status!=PNAM_OK)return status;
+            if(spectral){
+                std::array<float,6> norms[2]{};
+                for(int side=0;side<2;++side)for(size_t k=0;k<6;++k){
+                    double total=0.;for(auto& part:p->parts)if(part.side==side)total+=double(part.norms[k])*part.norms[k];
+                    norms[side][k]=float(std::sqrt(total));
+                }
+                status=execute([&](auto& part){
+                    return partsPerSide[part.side]>1?pnam_gpu_step_finish(part.engine,0,norms[part.side].data(),part.grad.data(),nullptr):PNAM_OK;
+                });
+                if(status!=PNAM_OK)return status;
+            }
+            }
+            for(int side=0;side<2;++side)std::fill(p->gradients[side].begin(),p->gradients[side].end(),0.f);
+            for(auto& part:p->parts)for(size_t j=0;j<part.grad.size();++j)p->gradients[part.side][j]+=part.grad[j];
+        } else if (p->mask == 3)
             status = packedStepImpl(p->engine, p->acoustic[0].data(), p->acoustic[1].data(),
                 c.hostInput?p->streamedInput.data():nullptr,c.hostInput?p->streamedTarget.data():nullptr,
                 c.hostInput?nullptr:p->offsets.data(), c.coeffs.data(), p->gradients[0].data(),
@@ -4516,7 +4983,23 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         }
         if (status != PNAM_OK) return status;
         const auto acoustic = GpuStepTiming::Clock::now();
-        if (p->film)
+        if(p->deviceConditioner) {
+            for(int side=0;side<2;++side){
+                if(p->film && side!=1)continue;
+                if(!(p->mask&(1u<<side)))continue;
+                auto& group=p->groups[p->film?0:side];
+                const size_t base=p->film?p->film->fullCount:p->hyper[side]->count;
+                if(p->film){
+                    std::copy(p->gradients[1].begin(),p->gradients[1].end(),p->filmGradient.begin());
+                    for(size_t k=0;k<p->film->liteIndex.size();++k)p->filmGradient[p->film->liteIndex[k]]+=p->gradients[0][k];
+                }
+                auto* device=p->conditionerEngine(side);
+                int rc=device->packed?pnam_gpu_select_conditioner(device,side):PNAM_OK;if(rc!=PNAM_OK)return rc;
+                rc=pnam_gpu_conditioner_backward(device,p->film?p->filmGradient.data():p->gradients[side].data(),
+                     group.gradient.data(),group.gradient.data()+base);
+                if(rc!=PNAM_OK)return rc;
+            }
+        } else if (p->film)
             p->film->backwardRow(p->groups[0].data(), p->filmRow,
                 p->gradients[0].empty() ? nullptr : p->gradients[0].data(),
                 p->gradients[1].empty() ? nullptr : p->gradients[1].data(), p->groups[0].gradient.data());
@@ -4536,7 +5019,34 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         const float factor = float(clip > 0. ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
         const float bias2 = float(1.-std::pow(.999,double(step)));
         const double bias1 = 1.-std::pow(.9,double(step));
-        for (size_t j = 0; j < p->sizes.size(); ++j) {
+        if(p->deterministic){
+            const int rc=pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
+                p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,int(clip>0.),int(p->wide),adamw,1);
+            if(rc!=PNAM_OK)return rc;
+        } else if(p->deviceAdam){
+            const float base=float(*std::max_element(p->rates.begin(),p->rates.end()));
+            size_t offset=0;
+            for(size_t j=0;j<p->sizes.size();++j){
+                std::copy_n(p->params[j],p->sizes[j],p->optimizerWeights.data()+offset);
+                std::copy_n(p->gradPtrs[j],p->sizes[j],p->optimizerGradients.data()+offset);
+                p->optimizerScales[j]=base>0.f?float(p->rates[j])/base:1.f;
+                offset+=p->sizes[j];
+            }
+            if(p->asyncAdam && p->scheduled){
+                int rc=pnam_gpu_adam_start_mode(p->engine,p->optimizerWeights.data(),p->optimizerGradients.data(),
+                    p->optimizerScales.data(),step,base,factor,float(decay),adamw);
+                if(rc!=PNAM_OK)return rc;
+                p->adamPending=true;
+            }else{
+                int rc=pnam_gpu_adam_update_mode(p->engine,p->optimizerWeights.data(),p->optimizerGradients.data(),
+                    p->optimizerScales.data(),step,base,factor,float(decay),adamw,p->optimizerWeights.data());
+                if(rc!=PNAM_OK)return rc;
+                offset=0;
+                for(size_t j=0;j<p->sizes.size();++j){
+                    std::copy_n(p->optimizerWeights.data()+offset,p->sizes[j],p->params[j]);offset+=p->sizes[j];
+                }
+            }
+        } else for (size_t j = 0; j < p->sizes.size(); ++j) {
             const Eigen::Index n = Eigen::Index(p->sizes[j]);
             Mlp::Vec w(p->params[j],n), m(p->moments[j],n), v(p->variances[j],n);
             Mlp::Vec value(p->adamScratch.data(), n);
@@ -4622,19 +5132,45 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
                 completed && skipped && isFinite(seconds) && seconds >= 0.,
                 "native scheduled batch arguments");
         *completed = 0; *skipped = 0;
-        const size_t batch = size_t(p->engine->options.batch);
+        const size_t batch = size_t(p->batch);
         const auto started = GpuStepTiming::Clock::now();
+        p->scheduled=true;
+        struct EndSchedule { PnamHostParametric* p; ~EndSchedule(){p->scheduled=false;} } end{p};
+
+        std::future<PnamHostParametric::Prepared> next;
+        const auto prefetch=[&](size_t i,int slot) {
+            return std::async(std::launch::async,[&,i,slot]{return p->prepare(captures[i],positions+i*batch,slot);});
+        };
+        if(p->hostPrefetch)next=prefetch(0,0);
         do {
             const size_t i = *completed;
+            PnamHostParametric::Prepared current;
+            if(next.valid()){
+                current=next.get();
+                if(!current.x.empty()){
+                    p->streamedInput.swap(current.x);p->streamedTarget.swap(current.y);
+                    p->prepared=true;
+                    for(auto* e:current.uploaded)pnam_gpu_select_prefetch(e,0,current.slot);
+                }
+                if(i+1<batches)next=prefetch(i+1,int((i+1)%2));
+            }
             const size_t step = firstStep + i - *skipped;
             const int rc = pnam_host_parametric_step(p, captures[i],
                 positions + i*batch, batch, step, rates[2*i], rates[2*i+1],
                 decay, clip, adamw);
+
+            p->prepared=false;
+            p->releasePrepared(current);
             if (rc == PNAM_ERR_NONFINITE) ++*skipped;
-            else if (rc != PNAM_OK) return rc;
+            else if (rc != PNAM_OK) {
+                if(next.valid()){auto unused=next.get();p->releasePrepared(unused);}
+                p->finishAdam();return rc;
+            }
             ++*completed;
         } while (*completed < batches &&
                  GpuStepTiming::ms(started, GpuStepTiming::Clock::now()) < seconds*1000.);
+        if(next.valid()){auto unused=next.get();p->releasePrepared(unused);}
+        p->finishAdam();
         return PNAM_OK;
     });
 #else
@@ -4648,7 +5184,9 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
 
 struct PnamHostCpu {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
-    int frames=0,batch=0,workers=0,activation=0,mode=0;
+    int frames=0,batch=0,workers=0,activation=0,mode=0,irTail=0;
+    bool fftIr=false, deterministic=false;
+    std::vector<std::unique_ptr<PnamFirFft>> fir[2];
     int channels[2]{};
     float scales[2]{};
     bool reuse=false,fast=false,residual=false,convergence=true,check=false,wide=false;
@@ -4680,7 +5218,8 @@ struct PnamHostCpu {
         bool valid=false;
     };
     std::vector<Capture> captures;
-    size_t acousticCount(int side) const { return size_t(179*channels[side]*channels[side]+86*channels[side]+1); }
+    size_t acousticBase(int side) const { return size_t(179*channels[side]*channels[side]+86*channels[side]+1); }
+    size_t acousticCount(int side) const { return acousticBase(side)+size_t(irTail); }
     size_t groupCount(int side) const {
         return mode==2 ? (side==0 ? film->paramCount():0) :
             mode==1 ? hyper[side]->paramCount():acousticCount(side);
@@ -4698,7 +5237,8 @@ struct PnamHostCpu {
     PnamA2Kernel* kernel(int side,int length,size_t index) {
         auto& v=kernels[side][length-1];
         while(v.size()<=index) {
-            Kernel k(pnam_a2_create_ex(channels[side],frames*length,scales[side],activation,0,0),a2_destroy);
+            Kernel k(pnam_a2_create_ex(channels[side],frames*length+(fftIr?irTail:0),scales[side],activation,
+                !fftIr&&irTail?irTail+1:0,int(deterministic)),a2_destroy);
             require(bool(k),"native CPU graph allocation failed");
             v.push_back(std::move(k));
         }
@@ -4759,6 +5299,29 @@ PNAM_PUBLIC PnamHostCpu* pnam_host_cpu_create(int frames,int batch,int workers,
     (void)lite;(void)full;(void)film;(void)reuse;(void)fast_fft;(void)floor_dbfs;(void)residual;
     (void)convergence;(void)spectral_cache_budget;(void)check_nonfinite;(void)wide_when_clipped;
     fail("native CPU training graph unavailable");return nullptr;
+#endif
+}
+PNAM_PUBLIC int pnam_host_cpu_options(PnamHostCpu* p,int deterministic,int irTaps,int fftIr){
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]{
+        require(p && !p->groups[0].bound && !p->groups[1].bound &&
+            (irTaps==0 || (p->mode==0 && irTaps>=2 && irTaps<=8192)),"invalid native CPU training options");
+        p->deterministic=deterministic!=0;p->irTail=irTaps?irTaps-1:0;p->fftIr=p->irTail && fftIr;
+        if(p->deterministic){
+            p->reuse=false;
+            if(p->film)p->film->mlp.eigen=false;
+            for(auto& branch:p->hyper)if(branch)branch->mlp.eigen=false;
+        }
+        if(p->irTail)p->reuse=false;
+        for(int side=0;side<2;++side){
+            p->weights[side].resize(p->acousticCount(side));p->gradients[side].resize(p->acousticCount(side));
+            if(p->fftIr)for(int w=0;w<p->batch;++w)p->fir[side].emplace_back(
+                std::make_unique<PnamFirFft>(size_t(p->frames),size_t(p->irTail)));
+        }
+        return PNAM_OK;
+    });
+#else
+    (void)p;(void)deterministic;(void)irTaps;(void)fftIr;return fail("native CPU training options unavailable");
 #endif
 }
 PNAM_PUBLIC void pnam_host_cpu_destroy(PnamHostCpu* p){delete p;}
@@ -4848,7 +5411,7 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
                 }
             }
         }
-        const bool mse=!c.dynamicLoss && c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
+        const bool mse=!p->irTail && !p->deterministic && !c.dynamicLoss && c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
         struct Windows{size_t first,second,n;};
         std::vector<Windows> windows;
         std::vector<uint8_t> used(count,0);
@@ -4882,7 +5445,7 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
                 backwards[i].resize(p->acousticCount(side));gradPtrs.push_back(backwards[i].data());
                 if(!mse){
                     kernels.push_back(p->kernel(side,int(g.n),kernelIndex[g.n-1]++));
-                    outputs[i].resize(n);outPtrs.push_back(outputs[i].data());
+                    outputs[i].resize(n+(p->fftIr?p->irTail:0));outPtrs.push_back(outputs[i].data());
                 }
             }
         }
@@ -4901,16 +5464,28 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
                 const size_t offset=side==1?0:windows.size();
                 for(size_t i=0;i<windows.size();++i){
                     const auto& g=windows[i];const auto& y=outputs[offset+i];
-                    std::copy_n(y.data(),frames,p->predictions[side].data()+g.first*frames);
-                    if(g.n==2)std::copy_n(y.data()+frames,frames,p->predictions[side].data()+g.second*frames);
+
+                    if(p->fftIr)
+                        p->fir[side][g.first]->forward(y.data(),p->weights[side].data()+p->acousticBase(side),
+                            p->predictions[side].data()+g.first*frames);
+                    else {
+                        std::copy_n(y.data(),frames,p->predictions[side].data()+g.first*frames);
+                        if(g.n==2)std::copy_n(y.data()+frames,frames,p->predictions[side].data()+g.second*frames);
+                    }
                 }
                 rc=pnam_cpu_pool_loss(p->pool.get(),p->predictions[side].data(),p->targets.data(),c.coeffs.data(),
                     count,frames,c.coeffs[3]!=0.f?p->spectralPtrs.data():nullptr,p->convergence,p->errors[side].data());
                 if(rc!=PNAM_OK)return rc;
                 for(size_t i=0;i<windows.size();++i){
                     const auto& g=windows[i];auto& row=outputs[offset+i];
-                    std::copy_n(p->errors[side].data()+g.first*frames,frames,row.data());
-                    if(g.n==2)std::copy_n(p->errors[side].data()+g.second*frames,frames,row.data()+frames);
+
+                    if(p->fftIr)
+                        p->fir[side][g.first]->backward(p->errors[side].data()+g.first*frames,row.data(),
+                            backwards[offset+i].data()+p->acousticBase(side));
+                    else {
+                        std::copy_n(p->errors[side].data()+g.first*frames,frames,row.data());
+                        if(g.n==2)std::copy_n(p->errors[side].data()+g.second*frames,frames,row.data()+frames);
+                    }
                 }
             }
             std::vector<const float*> errors;
@@ -5073,3 +5648,4 @@ PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* p, double* totals
 #endif
 }
 } // extern "C"
+

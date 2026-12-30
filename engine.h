@@ -502,6 +502,14 @@ PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* gl
 typedef struct PnamHostParametric PnamHostParametric;
 PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* engine,
     const PnamHyper* lite, const PnamHyper* full, const PnamFilm* film, unsigned mask);
+PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create_split(PnamGpuEngine* const* engines,
+    const int* sides,size_t count,size_t batch,const PnamHyper* lite,const PnamHyper* full,
+    const PnamFilm* film,unsigned mask,int wide_when_clipped,
+    int ir_tail,int host_ir,int fft_ir,float floor,int residual,int convergence,int workers);
+// Select already-initialized GPU optimization state; this session borrows it.
+PNAM_PUBLIC int pnam_host_parametric_options(PnamHostParametric* session, int resident, int conditioner, int adam, int async);
+PNAM_PUBLIC int pnam_host_parametric_prefetch_options(PnamHostParametric* session,int host,int device);
+PNAM_PUBLIC int pnam_host_parametric_activation_options(PnamHostParametric* session,int reuse);
 PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* session);
 PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* session, int group,
     float* const* params, float* const* moments, float* const* variances, const size_t* sizes, size_t count);
@@ -542,11 +550,17 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* session,
 typedef struct PnamHostCpu PnamHostCpu;
 /* Full native CPU training session; capture buffers and checkpoint views
  * are retained by the caller. Mode is 0 static, 1 HyperA2, 2 FiLM. */
+typedef struct PnamFirFft PnamFirFft;
+PNAM_PUBLIC PnamFirFft* pnam_fir_fft_create(size_t frames, size_t taps);
+PNAM_PUBLIC void pnam_fir_fft_destroy(PnamFirFft* session);
+PNAM_PUBLIC int pnam_fir_fft_forward(PnamFirFft* session,const float* raw,const float* tail,float* output);
+PNAM_PUBLIC int pnam_fir_fft_backward(PnamFirFft* session,const float* gradient,float* raw_gradient,float* tail_gradient);
 PNAM_PUBLIC PnamHostCpu* pnam_host_cpu_create(int frames, int batch, int workers,
     const int* channels, const float* scales, int activation, int mode,
     const PnamHyper* lite, const PnamHyper* full, const PnamFilm* film,
     int reuse, int fast_fft, float floor_dbfs, int residual, int convergence,
     size_t spectral_cache_budget, int check_nonfinite, int wide_when_clipped);
+PNAM_PUBLIC int pnam_host_cpu_options(PnamHostCpu* session,int deterministic,int ir_taps,int fft_ir);
 PNAM_PUBLIC void pnam_host_cpu_destroy(PnamHostCpu* session);
 PNAM_PUBLIC int pnam_host_cpu_bind(PnamHostCpu* session, int group,
     float* const* params, float* const* moments, float* const* variances,
@@ -596,3 +610,4 @@ PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* 
 #ifdef __cplusplus
 }
 #endif
+
