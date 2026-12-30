@@ -226,6 +226,40 @@ PNAM_PUBLIC void adam_update(float* w, const float* g, float* m, float* v, size_
     }
 }
 
+
+PNAM_PUBLIC int pnam_adam_grouped(float* const* weights, const float* const* grads,
+        float* const* moments, float* const* variances, const size_t* sizes,
+        const double* rates, size_t groups, size_t step, double decay,
+        double clip, int use_clip, int wide_when_clipped, int adamw, int validate) {
+    return guard([&]() -> int {
+        require(weights && grads && moments && variances && sizes && rates && groups && step &&
+                isFinite(decay) && (!use_clip || isFinite(clip)), "invalid grouped Adam arguments");
+        double norm = 0.;
+        size_t bad = 0;
+        for (size_t i = 0; i < groups; ++i) {
+            require(weights[i] && grads[i] && moments[i] && variances[i] && sizes[i] && isFinite(rates[i]),
+                    "invalid grouped Adam operand");
+            if (use_clip || validate) {
+                size_t groupBad = 0;
+                norm += pnam_grad_norm_sq(grads[i],sizes[i],&groupBad);
+                bad += groupBad;
+            }
+        }
+        if (validate && bad) return fail("non-finite gradient", PNAM_ERR_NONFINITE);
+        // Match the existing host update: clipping is applied before
+        // coupled weight decay, while AdamW shrinks weights independently.
+        const double scale = use_clip ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.;
+        const float bias2 = float(1.-std::pow(.999,double(step)));
+        const double bias1 = 1.-std::pow(.9,double(step));
+        const int mode = adamw ? 2 : decay != 0. ? 1 : 0;
+        for (size_t i = 0; i < groups; ++i)
+            adam_update(weights[i], grads[i], moments[i], variances[i], sizes[i],
+                scale, wide_when_clipped && scale < 1., mode, float(decay),
+                float(1.-rates[i]*decay), float(rates[i]/bias1), bias2);
+        return PNAM_OK;
+    });
+}
+
 // Fast conventional CPU Adam: one call for all parameter groups, a global
 // double norm and vectorized float32 updates (the scalar/NumPy path remains).
 PNAM_PUBLIC int pnam_adam_eigen(float* const* weights, const float* const* grads,
@@ -1354,7 +1388,25 @@ struct PNAM_HIDDEN PnamCpuPool {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     // Keep cpugrad's MIT worker pool, with OS scheduling as in the
     // equivalent Python ThreadPoolExecutor (no extra affinity policy).
-    struct Worker { void PinThread() {} };
+    struct Worker {
+        struct Entry {
+            int channels, frames, activation;
+            float scale;
+            std::unique_ptr<PnamA2Kernel, decltype(&a2_destroy)> kernel;
+        };
+        std::vector<Entry> kernels;
+        void PinThread() {}
+        PnamA2Kernel* mseKernel(int channels, int frames, float scale, int activation) {
+            for (auto& entry : kernels)
+                if (entry.channels == channels && entry.frames == frames &&
+                    entry.scale == scale && entry.activation == activation) return entry.kernel.get();
+            std::unique_ptr<PnamA2Kernel, decltype(&a2_destroy)> kernel(
+                pnam_a2_create_ex(channels, frames, scale, activation, 0, 0), a2_destroy);
+            if (!kernel) return nullptr;
+            kernels.push_back({channels, frames, activation, scale, std::move(kernel)});
+            return kernels.back().kernel.get();
+        }
+    };
     std::vector<std::unique_ptr<Worker>> workers;
     std::unique_ptr<cpugrad::WorkerPoolT<Worker>> pool;
 #endif
@@ -1490,6 +1542,115 @@ PNAM_PUBLIC int a2_mse(PnamA2Kernel* k, const float* weights, const float* input
         return fail("built without the cpugrad graph (PNAM_CPUGRAD_NO_GRAPH)");
 #endif
     });
+}
+
+
+PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* p, const int* channels, const int* frames,
+        const float* scales, int activation, const float* const* weights,
+        const float* const* inputs, const float* const* targets, float* const* outputs,
+        size_t count, double multiplier) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]() -> int {
+        require(p && channels && frames && scales && weights && inputs && targets &&
+                outputs && count && isFinite(multiplier), "invalid CPU MSE task batch");
+        for (size_t i = 0; i < count; ++i)
+            require(frames[i] > 0 && weights[i] && inputs[i] && targets[i] && outputs[i],
+                    "invalid CPU MSE task operands");
+        std::atomic<size_t> next{0};
+        std::vector<int> status(count, PNAM_OK);
+        p->pool->Run([&](PnamCpuPool::Worker& worker, size_t) {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                try {
+                    auto* k = worker.mseKernel(channels[i], frames[i], scales[i], activation);
+                    status[i] = k ? a2_mse(k, weights[i], inputs[i], targets[i],
+                                           float(2. * multiplier / frames[i]), outputs[i]) : PNAM_ERR;
+                } catch (...) { status[i] = PNAM_ERR; }
+            }
+        });
+        for (int rc : status)
+            if (rc != PNAM_OK) return fail("native CPU MSE task failed", rc);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)channels; (void)frames; (void)scales; (void)activation;
+    (void)weights; (void)inputs; (void)targets; (void)outputs; (void)count; (void)multiplier;
+    return fail("built without the cpugrad graph");
+#endif
+}
+
+PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* p, const float* predictions,
+        const float* targets, const float* coefficients, size_t count, size_t frames,
+        PnamSpectral* const* spectral, int spectral_convergence, float* gradients) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]() -> int {
+        require(p && predictions && targets && coefficients && count && frames && gradients &&
+                count <= size_t(std::numeric_limits<int>::max()) &&
+                coeffs_valid(coefficients, int(count)), "invalid CPU loss batch");
+        bool useSpectral = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (coefficients[i*PNAM_COEFFS+3] != 0.f) {
+                require(spectral && spectral[i] && frames > 1024, "CPU loss requires MRSTFT state");
+                useSpectral = true;
+            }
+        }
+        std::vector<std::array<double,6>> sums(useSpectral ? count : 0);
+        std::vector<int> status(count, PNAM_OK);
+        std::atomic<size_t> next{0};
+        p->pool->Run([&](PnamCpuPool::Worker&, size_t) {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                const float* coeff = coefficients+i*PNAM_COEFFS;
+                float* gradient = gradients+i*frames;
+                std::fill_n(gradient, frames, 0.f);
+                waveform_gradient(predictions+i*frames, targets+i*frames, frames, coeff, gradient);
+                if (coeff[3] != 0.f)
+                    status[i] = mrstft_forward(spectral[i], predictions+i*frames,
+                                               targets+i*frames, sums[i].data());
+            }
+        });
+        for (int rc : status)
+            if (rc != PNAM_OK) return fail("native CPU MRSTFT forward failed", rc);
+        if (!useSpectral) return PNAM_OK;
+        // The global norms are reduced in the original window order, not
+        // worker completion order, exactly like the Python reference.
+        double norms[6] = {}, sizes[3] = {};
+        PnamSpectral* any = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            if (coefficients[i*PNAM_COEFFS+3] == 0.f) continue;
+            any = spectral[i];
+            for (int j = 0; j < 6; ++j) norms[j] += sums[i][j];
+        }
+        for (int j = 0; j < 6; ++j) norms[j] = std::sqrt(norms[j]);
+        if (!spectral_convergence) norms[0] = norms[2] = norms[4] = 0.;
+        for (int j = 0; j < 3; ++j) sizes[j] = double(count)*mrstft_count(any,j);
+        next.store(0, std::memory_order_relaxed);
+        p->pool->Run([&](PnamCpuPool::Worker&, size_t) {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                const float* coeff = coefficients+i*PNAM_COEFFS;
+                if (coeff[3] == 0.f) continue;
+                try {
+                    std::vector<float> work(frames,0.f);
+                    status[i] = mrstft_backward(spectral[i], norms, sizes, work.data());
+                    const float scale = float(coeff[3]*coeff[6]/3.);
+                    float* gradient = gradients+i*frames;
+                    for (size_t j = 0; j < frames; ++j) gradient[j] += scale*work[j];
+                } catch (...) { status[i] = PNAM_ERR; }
+            }
+        });
+        for (int rc : status)
+            if (rc != PNAM_OK) return fail("native CPU MRSTFT backward failed", rc);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)predictions; (void)targets; (void)coefficients; (void)count; (void)frames;
+    (void)spectral; (void)spectral_convergence; (void)gradients;
+    return fail("built without the cpugrad graph");
+#endif
 }
 
 PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int shared,
@@ -4071,63 +4232,64 @@ PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* gl
 
 }  // extern "C"
 
-/* Native host-side parametric training session. The parameter/moment arrays
- * are owned by Python and remain authoritative for validation/checkpoints.
- * Only temporary acoustic weights, gradients and conditioner state live here. */
+/* Native host-side parametric training session. Shared parameter/moment
+ * buffers may be native-owned; their views remain authoritative for host
+ * validation and checkpoints. Temporary weights and gradients live here. */
+struct PnamTrainingGroup {
+    std::vector<float*> params, moments, variances;
+    std::vector<size_t> sizes;
+    std::vector<float> packed, gradient;
+    const float* direct = nullptr;
+    std::vector<const float*> gradPtrs;
+    bool bound = false;
+    void bind(float* const* p, float* const* m, float* const* v,
+              const size_t* n, size_t count, size_t expected) {
+        require(p && m && v && n && count && count <= 1024, "invalid native parametric group");
+        size_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            require(p[i] && m[i] && v[i] && n[i] && n[i] <= expected-total,
+                    "native parametric group shape");
+            total += n[i];
+        }
+        require(total == expected, "native parametric parameter count mismatch");
+        params.assign(p, p+count); moments.assign(m, m+count); variances.assign(v, v+count);
+        sizes.assign(n, n+count);
+        direct = nullptr;
+        packed.resize(total); gradient.resize(total); gradPtrs.resize(count);
+        size_t pos = 0;
+        for (size_t i = 0; i < count; ++i) {
+            gradPtrs[i] = gradient.data()+pos; pos += sizes[i];
+        }
+        bound = true;
+    }
+    void useContiguous(const float* data, size_t count) {
+        require(bound && data && count == gradient.size(), "native contiguous parameter count");
+        size_t pos = 0;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            require(params[i] == data+pos, "native contiguous parameter layout");
+            pos += sizes[i];
+        }
+        direct = data;
+    }
+    const float* data() const { return direct ? direct : packed.data(); }
+    void gather() {
+        if (!direct) {
+            size_t pos = 0;
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
+            }
+        }
+        std::fill(gradient.begin(), gradient.end(), 0.f);
+    }
+};
+
 struct PnamHostParametric {
 #ifndef PNAM_CPUGRAD_NO_GPU
     PnamGpuEngine* engine = nullptr;
     unsigned mask = 0;
     std::unique_ptr<PnamHyper> hyper[2];
     std::unique_ptr<PnamFilm> film;
-    struct Group {
-        std::vector<float*> params, moments, variances;
-        std::vector<size_t> sizes;
-        std::vector<float> packed, gradient;
-        const float* direct = nullptr;
-        std::vector<const float*> gradPtrs;
-        bool bound = false;
-        void bind(float* const* p, float* const* m, float* const* v,
-                  const size_t* n, size_t count, size_t expected) {
-            require(p && m && v && n && count && count <= 1024, "invalid native parametric group");
-            size_t total = 0;
-            for (size_t i = 0; i < count; ++i) {
-                require(p[i] && m[i] && v[i] && n[i] && n[i] <= expected-total,
-                        "native parametric group shape");
-                total += n[i];
-            }
-            require(total == expected, "native parametric parameter count mismatch");
-            params.assign(p, p+count); moments.assign(m, m+count); variances.assign(v, v+count);
-            sizes.assign(n, n+count);
-            direct = nullptr;
-            packed.resize(total); gradient.resize(total); gradPtrs.resize(count);
-            size_t pos = 0;
-            for (size_t i = 0; i < count; ++i) {
-                gradPtrs[i] = gradient.data()+pos; pos += sizes[i];
-            }
-            bound = true;
-        }
-        void useContiguous(const float* data, size_t count) {
-            require(bound && data && count == gradient.size(), "native contiguous parameter count");
-            size_t pos = 0;
-            for (size_t i = 0; i < sizes.size(); ++i) {
-                require(params[i] == data+pos, "native contiguous parameter layout");
-                pos += sizes[i];
-            }
-            direct = data;
-        }
-        const float* data() const { return direct ? direct : packed.data(); }
-        void gather() {
-            if (!direct) {
-                size_t pos = 0;
-                for (size_t i = 0; i < sizes.size(); ++i) {
-                    std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
-                }
-            }
-            std::fill(gradient.begin(), gradient.end(), 0.f);
-        }
-    };
-    Group groups[2];
+    PnamTrainingGroup groups[2];
     PnamHyper::Row hyperRows[2];
     PnamFilm::Row filmRow;
     std::vector<float> acoustic[2], gradients[2];
@@ -4437,6 +4599,390 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
     return fail("native host parametric step unavailable");
 #endif
 }
+
+
+struct PnamHostCpu {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    int frames=0,batch=0,workers=0,activation=0,mode=0;
+    int channels[2]{};
+    float scales[2]{};
+    bool reuse=false,fast=false,residual=false,convergence=true,check=false,wide=false;
+    float floor=-300.f;
+    std::unique_ptr<PnamCpuPool,decltype(&pnam_cpu_pool_destroy)> pool{nullptr,pnam_cpu_pool_destroy};
+    using Kernel=std::unique_ptr<PnamA2Kernel,decltype(&a2_destroy)>;
+    std::vector<Kernel> kernels[2][2];
+    std::unique_ptr<PnamSpectralCache,decltype(&mrstft_cache_destroy)> cache{nullptr,mrstft_cache_destroy};
+    std::vector<std::unique_ptr<PnamSpectral,decltype(&mrstft_destroy)>> spectral;
+    std::vector<PnamSpectral*> spectralPtrs;
+    std::unique_ptr<PnamHyper> hyper[2];
+    std::unique_ptr<PnamFilm> film;
+    PnamHyper::Row hyperRows[2];
+    PnamFilm::Row filmRow;
+    PnamTrainingGroup groups[2];
+    std::vector<float> weights[2], gradients[2], predictions[2], errors[2], targets;
+    std::vector<float*> params,moments,variances;
+    std::vector<const float*> gradPtrs;
+    std::vector<size_t> sizes;
+    std::vector<double> rates;
+    std::vector<uint8_t> baseRates;
+    struct Capture {
+        const float* input=nullptr;
+        const float* target=nullptr;
+        size_t maxStart=0;
+        std::vector<float> controls, coeffs;
+        bool valid=false;
+    };
+    std::vector<Capture> captures;
+    size_t acousticCount(int side) const { return size_t(179*channels[side]*channels[side]+86*channels[side]+1); }
+    size_t groupCount(int side) const {
+        return mode==2 ? (side==0 ? film->paramCount():0) :
+            mode==1 ? hyper[side]->paramCount():acousticCount(side);
+    }
+    void bindOptimizer() {
+        params.clear(); moments.clear(); variances.clear(); gradPtrs.clear();
+        sizes.clear(); rates.clear(); baseRates.clear();
+        for (auto& g : groups) if (g.bound)
+            for(size_t j=0;j<g.sizes.size();++j) {
+                params.push_back(g.params[j]); moments.push_back(g.moments[j]);
+                variances.push_back(g.variances[j]); gradPtrs.push_back(g.gradPtrs[j]);
+                sizes.push_back(g.sizes[j]); rates.push_back(0.); baseRates.push_back(j==0);
+            }
+    }
+    PnamA2Kernel* kernel(int side,int length,size_t index) {
+        auto& v=kernels[side][length-1];
+        while(v.size()<=index) {
+            Kernel k(pnam_a2_create_ex(channels[side],frames*length,scales[side],activation,0,0),a2_destroy);
+            require(bool(k),"native CPU graph allocation failed");
+            v.push_back(std::move(k));
+        }
+        return v[index].get();
+    }
+    void ensureSpectral(size_t count) {
+        while(spectral.size()<count) {
+            std::unique_ptr<PnamSpectral,decltype(&mrstft_destroy)> state(
+                mrstft_create_floor(frames,int(fast),floor),mrstft_destroy);
+            require(bool(state),"native CPU MRSTFT state allocation failed");
+            if(residual) require(mrstft_enable_residual(state.get())==PNAM_OK,"native CPU residual MRSTFT unavailable");
+            if(cache) mrstft_set_cache(state.get(),cache.get());
+            spectralPtrs.push_back(state.get()); spectral.push_back(std::move(state));
+        }
+    }
+#endif
+};
+PNAM_PUBLIC PnamHostCpu* pnam_host_cpu_create(int frames,int batch,int workers,
+        const int* channels,const float* scales,int activation,int mode,
+        const PnamHyper* lite,const PnamHyper* full,const PnamFilm* film,
+        int reuse,int fast_fft,float floor_dbfs,int residual,int convergence,
+        size_t spectral_cache_budget,int check_nonfinite,int wide_when_clipped) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    try {
+        g_error.clear();
+        require(frames>0 && batch>0 && workers>0 && channels && scales &&
+                mode>=0 && mode<=2, "invalid native CPU training geometry");
+        require(mode==2 ? bool(film) : mode==1 ? bool(lite)&&bool(full) : true,
+                "invalid native CPU conditioner");
+        auto p=std::make_unique<PnamHostCpu>();
+        p->frames=frames;p->batch=batch;p->workers=workers;p->activation=activation;p->mode=mode;
+        p->reuse=reuse;p->fast=fast_fft;p->floor=floor_dbfs;p->residual=residual;
+        p->convergence=convergence;p->check=check_nonfinite;p->wide=wide_when_clipped;
+        p->pool.reset(pnam_cpu_pool_create(size_t(workers)));
+        require(bool(p->pool),"native CPU training worker pool unavailable");
+        if(spectral_cache_budget) p->cache.reset(mrstft_cache_create(spectral_cache_budget));
+        if(mode==2) {
+            p->film=std::make_unique<PnamFilm>(*film);p->film->mlp.eigen=true;
+        } else if(mode==1) {
+            p->hyper[0]=std::make_unique<PnamHyper>(*lite);p->hyper[1]=std::make_unique<PnamHyper>(*full);
+            for(auto& branch:p->hyper) branch->mlp.eigen=true;
+        }
+        for(int side=0;side<2;++side) {
+            require((channels[side]==3 || channels[side]==8 || channels[side]==16) && isFinite(scales[side]),
+                    "invalid native CPU acoustic shape");
+            p->channels[side]=channels[side];p->scales[side]=scales[side];
+            const size_t n=p->acousticCount(side);
+            require(mode==2 ? n==size_t(side?film->fullCount:film->liteCount):
+                    mode==1 ? n==size_t(p->hyper[side]->count):true,"native CPU conditioner dimensions");
+            p->weights[side].resize(n);p->gradients[side].resize(n);
+            p->predictions[side].resize(size_t(frames)*batch);p->errors[side].resize(size_t(frames)*batch);
+        }
+        p->targets.resize(size_t(frames)*batch);
+        return p.release();
+    } catch(const std::exception& e){g_error=e.what();return nullptr;}
+#else
+    (void)frames;(void)batch;(void)workers;(void)channels;(void)scales;(void)activation;(void)mode;
+    (void)lite;(void)full;(void)film;(void)reuse;(void)fast_fft;(void)floor_dbfs;(void)residual;
+    (void)convergence;(void)spectral_cache_budget;(void)check_nonfinite;(void)wide_when_clipped;
+    fail("native CPU training graph unavailable");return nullptr;
+#endif
+}
+PNAM_PUBLIC void pnam_host_cpu_destroy(PnamHostCpu* p){delete p;}
+PNAM_PUBLIC int pnam_host_cpu_bind(PnamHostCpu* p,int group,float* const* params,float* const* moments,
+        float* const* variances,const size_t* sizes,size_t count,const float* contiguous) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]{
+        require(p && group>=0 && group<2 && p->groupCount(group),"invalid native CPU group");
+        auto& g=p->groups[group];
+        g.bind(params,moments,variances,sizes,count,p->groupCount(group));
+        if(contiguous) g.useContiguous(contiguous,g.gradient.size());
+        p->bindOptimizer();return PNAM_OK;
+    });
+#else
+    (void)p;(void)group;(void)params;(void)moments;(void)variances;(void)sizes;(void)count;(void)contiguous;
+    return fail("native CPU training graph unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* p,size_t index,const float* input,const float* target,
+        size_t maxStart,const float* controls,size_t controlCount,const float* coeff) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]{
+        require(p && input && target && coeff && index<(1u<<20) && coeffs_valid(coeff,1) && coeff[4]==0.f,
+                "invalid native CPU capture");
+        const size_t n=p->mode==2?p->film->mlp.inputCount():p->mode==1?p->hyper[0]->mlp.inputCount():0;
+        require(controlCount==n && (!n || controls),"native CPU control dimensions");
+        require(coeff[3]==0.f || p->frames>1024,"MRSTFT requires frames > 1024");
+        // Preflight library/FFT support at registration, before any update.
+        if(coeff[3]!=0.f)p->ensureSpectral(size_t(p->batch));
+        if(p->captures.size()<=index)p->captures.resize(index+1);
+        auto& c=p->captures[index];c.input=input;c.target=target;c.maxStart=maxStart;
+        if(n)c.controls.assign(controls,controls+n);
+        c.coeffs.resize(size_t(p->batch)*PNAM_COEFFS);
+        for(int i=0;i<p->batch;++i)std::copy_n(coeff,PNAM_COEFFS,c.coeffs.data()+i*PNAM_COEFFS);
+        c.valid=true;return PNAM_OK;
+    });
+#else
+    (void)p;(void)index;(void)input;(void)target;(void)maxStart;(void)controls;(void)controlCount;(void)coeff;
+    return fail("native CPU training graph unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t* positions,
+        size_t count,size_t step,double audioRate,double hyperRate,double decay,double clip,int use_clip,int adamw) {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]()->int{
+        require(p && positions && step && count==size_t(p->batch) && capture<p->captures.size() &&
+                p->captures[capture].valid,"invalid native CPU batch");
+        auto& c=p->captures[capture];const size_t frames=size_t(p->frames);
+        for(size_t i=0;i<count;++i)require(positions[i]<=c.maxStart,"native CPU window outside capture");
+        for(int side=0;side<(p->mode==2?1:2);++side){
+            require(p->groups[side].bound,"native CPU parameter group unbound");p->groups[side].gather();
+        }
+        if(p->mode==2) p->film->forwardRow(p->groups[0].data(),c.controls.data(),p->filmRow,
+                                           p->weights[0].data(),p->weights[1].data());
+        else for(int side=0;side<2;++side)
+            if(p->mode==1)p->hyper[side]->forwardRow(p->groups[side].data(),c.controls.data(),
+                         p->hyperRows[side],p->weights[side].data());
+            else std::copy_n(p->groups[side].data(),p->acousticCount(side),p->weights[side].data());
+        const bool mse=c.coeffs[1]==0.f && c.coeffs[3]==0.f && c.coeffs[4]==0.f;
+        struct Windows{size_t first,second,n;};
+        std::vector<Windows> windows;
+        std::vector<uint8_t> used(count,0);
+        size_t pairs=0;
+        for(size_t i=0;i<count;++i){
+            if(used[i])continue;
+            size_t j=count;
+            if(p->reuse && frames<=8192 && (mse || pairs<2))
+                for(size_t k=0;k<count;++k)
+                    if(!used[k] && k!=i && uint64_t(positions[k])==uint64_t(positions[i])+frames){j=k;break;}
+            used[i]=1;
+            if(j<count){used[j]=1;++pairs;windows.push_back({i,j,2});}
+            else windows.push_back({i,i,1});
+        }
+        if(windows.size()*2<std::min(count*2,size_t(p->workers))){
+            windows.clear();for(size_t i=0;i<count;++i)windows.push_back({i,i,1});
+        }
+        const size_t tasks=windows.size()*2;
+        std::vector<int> channels, lengths;std::vector<float> scales;
+        std::vector<const float*> weights,inputs,targets;
+        std::vector<PnamA2Kernel*> kernels;
+        std::vector<std::vector<float>> outputs(tasks),backwards(tasks);
+        std::vector<float*> outPtrs,gradPtrs;
+        for(int side:{1,0}){
+            size_t kernelIndex[2]{};
+            for(const auto& g:windows){
+                const size_t i=weights.size();const size_t n=g.n*frames;
+                channels.push_back(p->channels[side]);lengths.push_back(int(n));scales.push_back(p->scales[side]);
+                weights.push_back(p->weights[side].data());
+                inputs.push_back(c.input+positions[g.first]);targets.push_back(c.target+positions[g.first]);
+                backwards[i].resize(p->acousticCount(side));gradPtrs.push_back(backwards[i].data());
+                if(!mse){
+                    kernels.push_back(p->kernel(side,int(g.n),kernelIndex[g.n-1]++));
+                    outputs[i].resize(n);outPtrs.push_back(outputs[i].data());
+                }
+            }
+        }
+        int rc;
+        if(mse){
+            const double multiplier=double(c.coeffs[0])*c.coeffs[6]*count*frames*.5;
+            rc=pnam_cpu_pool_mse(p->pool.get(),channels.data(),lengths.data(),scales.data(),p->activation,
+                weights.data(),inputs.data(),targets.data(),gradPtrs.data(),tasks,multiplier);
+            if(rc!=PNAM_OK)return rc;
+        } else {
+            rc=pnam_cpu_pool_run(p->pool.get(),kernels.data(),weights.data(),inputs.data(),outPtrs.data(),tasks,0);
+            if(rc!=PNAM_OK)return rc;
+            for(size_t i=0;i<count;++i)std::copy_n(c.target+positions[i],frames,p->targets.data()+i*frames);
+            if(c.coeffs[3]!=0.f)p->ensureSpectral(count);
+            for(int side:{1,0}){
+                const size_t offset=side==1?0:windows.size();
+                for(size_t i=0;i<windows.size();++i){
+                    const auto& g=windows[i];const auto& y=outputs[offset+i];
+                    std::copy_n(y.data(),frames,p->predictions[side].data()+g.first*frames);
+                    if(g.n==2)std::copy_n(y.data()+frames,frames,p->predictions[side].data()+g.second*frames);
+                }
+                rc=pnam_cpu_pool_loss(p->pool.get(),p->predictions[side].data(),p->targets.data(),c.coeffs.data(),
+                    count,frames,c.coeffs[3]!=0.f?p->spectralPtrs.data():nullptr,p->convergence,p->errors[side].data());
+                if(rc!=PNAM_OK)return rc;
+                for(size_t i=0;i<windows.size();++i){
+                    const auto& g=windows[i];auto& row=outputs[offset+i];
+                    std::copy_n(p->errors[side].data()+g.first*frames,frames,row.data());
+                    if(g.n==2)std::copy_n(p->errors[side].data()+g.second*frames,frames,row.data()+frames);
+                }
+            }
+            std::vector<const float*> errors;
+            for(const auto& row:outputs)errors.push_back(row.data());
+            rc=pnam_cpu_pool_run(p->pool.get(),kernels.data(),nullptr,errors.data(),gradPtrs.data(),tasks,1);
+            if(rc!=PNAM_OK)return rc;
+        }
+        for(int side:{1,0}){
+            auto& g=p->gradients[side];std::fill(g.begin(),g.end(),0.f);
+            const size_t offset=side==1?0:windows.size();
+            for(size_t i=0;i<windows.size();++i){
+                const float factor=mse?float(windows[i].n):1.f;
+                const auto& row=backwards[offset+i];
+                for(size_t j=0;j<g.size();++j)g[j]+=factor*row[j];
+            }
+            if(mse)for(auto& v:g)v/=float(count);
+        }
+        if(p->mode==2)p->film->backwardRow(p->groups[0].data(),p->filmRow,
+            p->gradients[0].data(),p->gradients[1].data(),p->groups[0].gradient.data());
+        else for(int side=0;side<2;++side)
+            if(p->mode==1)p->hyper[side]->backwardRow(p->groups[side].data(),p->hyperRows[side],
+                p->gradients[side].data(),p->groups[side].gradient.data());
+            else std::copy(p->gradients[side].begin(),p->gradients[side].end(),p->groups[side].gradient.begin());
+        for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRates[i]?audioRate:hyperRate;
+        return pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
+            p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,use_clip,p->wide,adamw,p->check);
+    });
+#else
+    (void)p;(void)capture;(void)positions;(void)count;(void)step;(void)audioRate;(void)hyperRate;
+    (void)decay;(void)clip;(void)use_clip;(void)adamw;
+    return fail("native CPU training graph unavailable");
+#endif
+}
+
+PNAM_PUBLIC int pnam_training_batch_plan(const size_t* lengths, size_t captures,
+        size_t batch, int drop_last, PnamTrainingShuffle shuffle, void* context,
+        size_t* permutation, size_t* starts, size_t* counts, size_t* total) {
+    return guard([&]() -> int {
+        require(lengths && batch && shuffle && permutation && starts && counts && total,
+                "invalid training batch plan arguments");
+        *total = 0;
+        size_t offset = 0;
+        std::vector<std::pair<size_t,size_t>> batches;
+        for (size_t capture = 0; capture < captures; ++capture) {
+            const size_t n = lengths[capture];
+            require(n <= std::numeric_limits<size_t>::max() - offset, "training plan overflow");
+            std::iota(permutation + offset, permutation + offset + n, offset);
+            if (shuffle(permutation + offset, n, context) < 0)
+                return fail("host window shuffle failed");
+            const size_t end = drop_last ? n / batch * batch : n;
+            for (size_t j = 0; j < end;) {
+                const size_t count = std::min(batch, end-j);
+                batches.emplace_back(offset+j, count);
+                j += count;
+            }
+            offset += n;
+        }
+        std::vector<size_t> order(batches.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        if (shuffle(order.data(), order.size(), context) < 0)
+            return fail("host batch shuffle failed");
+        for (size_t i = 0; i < order.size(); ++i) {
+            require(order[i] < batches.size(), "invalid shuffled batch index");
+            starts[i] = batches[order[i]].first;
+            counts[i] = batches[order[i]].second;
+        }
+        *total = order.size();
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC int pnam_training_epoch_loop(size_t start, PnamTrainingEpochCallback should_run,
+        PnamTrainingEpochCallback execute, void* context) {
+    return guard([&]() -> int {
+        require(should_run && execute, "invalid training epoch callbacks");
+        for (size_t epoch = start;; ++epoch) {
+            const int proceed = should_run(epoch, context);
+            if (proceed < 0) return fail("host epoch limit failed");
+            if (!proceed) return PNAM_OK;
+            const int result = execute(epoch, context);
+            if (result < 0) return fail("host epoch execution failed");
+            if (!result) return 1;
+            require(epoch < std::numeric_limits<size_t>::max(), "training epoch overflow");
+        }
+    });
+}
+
+PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCpu* cpu,
+        const size_t* captures, const uint32_t* positions, const double* rates,
+        size_t total, size_t batch, size_t first_step, double decay, double clip, int use_clip, int adamw,
+        PnamTrainingPoll poll, PnamTrainingFallback fallback, PnamTrainingNativeProgress progress,
+        void* context) {
+    return guard([&]() -> int {
+        require(poll && fallback && progress && first_step && batch &&
+                (!(session || cpu) || (captures && positions && rates)) && !(session && cpu), "invalid training batch callbacks");
+        require(total <= std::numeric_limits<size_t>::max() - first_step, "training step overflow");
+        using Clock = std::chrono::steady_clock;
+        auto lastPoll = Clock::now();
+        size_t done = 0, step = first_step;
+        while (done < total) {
+            const auto now = Clock::now();
+            if (!done || now-lastPoll >= std::chrono::milliseconds(250)) {
+                lastPoll = now;
+                const int proceed = poll(done, context);
+                if (proceed < 0) return fail("host training poll failed");
+                if (!proceed) return 1;
+            }
+            if ((session || cpu) && captures[done] != std::numeric_limits<size_t>::max()) {
+                size_t block = 1;
+                while (block < 16 && block < total-done &&
+                       captures[done+block] != std::numeric_limits<size_t>::max()) ++block;
+                size_t completed=0, skipped=0;
+                const auto started = Clock::now();
+                if (cpu) {
+                    do {
+                        const size_t i=done+completed;
+                        const int rc=pnam_host_cpu_step(cpu,captures[i],positions+i*batch,batch,
+                            step+completed-skipped,rates[2*i],rates[2*i+1],decay,clip,use_clip,adamw);
+                        if(rc==PNAM_ERR_NONFINITE)++skipped;
+                        else if(rc!=PNAM_OK)return rc;
+                        ++completed;
+                    } while(completed<block && Clock::now()-started<std::chrono::milliseconds(100));
+                } else {
+                    const int rc = pnam_host_parametric_run_schedule(session, captures+done,
+                        positions+done*batch, rates+2*done, block, step, .10, decay, clip,
+                        adamw, &completed, &skipped);
+                    if (rc != PNAM_OK) return rc;
+                }
+                require(completed && completed <= block && skipped <= completed,
+                        "invalid native training block result");
+                done += completed;
+                step += completed-skipped;
+                const double elapsed = std::chrono::duration<double>(Clock::now()-started).count();
+                const int proceed = progress(done, completed, skipped, elapsed, context);
+                if (proceed < 0) return fail("host training progress failed");
+                if (!proceed) return 1;
+            } else {
+                size_t accepted = 0;
+                const int proceed = fallback(done, &accepted, context);
+                if (proceed < 0) return fail("host training fallback failed");
+                if (!proceed) return 1;
+                require(accepted <= 1, "invalid fallback update count");
+                step += accepted;
+                ++done;
+            }
+        }
+        return PNAM_OK;
+    });
+}
+
 PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* p, double* totals, int reset) {
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] { require(p && totals, "native parametric timing output missing");

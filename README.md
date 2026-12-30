@@ -131,3 +131,20 @@ target attributes. PARANAM_CPUGRAD_CPU_AMX controls it. Each worker requests
 OS tile permission and falls back to SIMD for unsupported processors,
 shapes, or operand ranges. The explicit benchmark checks its numerical
 result and confirms a speed improvement before selecting it.
+
+
+### Native training sessions
+
+The engine exposes native-owned parameter/Adam storage, an epoch dispatcher
+and a batch planner/dispatcher. The planner calls the host's checkpoint-compatible
+random shuffle, preserving the exact existing RNG sequence, window selection
+and legacy capture order. The dispatcher executes resident GPU HyperA2/FiLM
+and supported packed CPU Static/HyperA2/FiLM steps directly in C++, with
+bounded blocks for pause/stop polling. The CPU session combines the native
+conditioner, cpugrad window graphs, waveform and MRSTFT loss and grouped
+Adam/AdamW. The host retains dataset I/O, progress, validation, checkpoint
+serialization, export, and compatibility callbacks for ineligible paths (for
+example deterministic/legacy arithmetic, trainable IR FFT and other
+unsupported option combinations). These callbacks must not advance Adam
+on a rejected update. The ABI also exposes native CPU loss/MSE dispatch and
+grouped optimizers for those compatible fallback operations.

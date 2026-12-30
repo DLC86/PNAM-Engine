@@ -115,6 +115,17 @@ PNAM_PUBLIC int pnam_cpu_pool_run(PnamCpuPool* pool, PnamA2Kernel* const* kernel
 PNAM_PUBLIC int a2_mse(PnamA2Kernel* k, const float* weights, const float* input,
                        const float* target, float factor, float* gradient);
 
+
+/* MSE uses native per-worker cached graphs, not one graph per batch window. */
+PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* pool, const int* channels, const int* frames,
+    const float* scales, int activation, const float* const* weights, const float* const* inputs,
+    const float* const* targets, float* const* outputs, size_t count, double multiplier);
+/* Full CPU waveform/MRSTFT gradient for a batch. Spectral states are owned
+ * by the native spectral cache and must be distinct for each window. */
+PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* pool, const float* predictions,
+    const float* targets, const float* coefficients, size_t count, size_t frames,
+    PnamSpectral* const* spectral, int spectral_convergence, float* gradients);
+
 // Whole-batch CPU step with the full loss (waveform + level + MR-STFT):
 // weights is (batch, count) per-window (parametric) or, when shared != 0, one
 // (count) vector. inputs (batch, frames+6346+ir_tail), targets (batch,
@@ -156,6 +167,12 @@ PNAM_PUBLIC int mrstft_backward(PnamSpectral* s, const double* norms, const doub
 PNAM_PUBLIC int mrstft_count(PnamSpectral* s, int resolution);
 
 // Adam/AdamW update, bit-identical to native/fast_cpu/adam.cpp.
+/* Grouped Adam and AdamW, including coupled weight decay and the legacy
+ * NumPy-compatible scalar update; computes one global clip norm. */
+PNAM_PUBLIC int pnam_adam_grouped(float* const* weights, const float* const* grads,
+    float* const* moments, float* const* variances, const size_t* sizes,
+    const double* rates, size_t groups, size_t step, double decay,
+    double clip, int use_clip, int wide_when_clipped, int adamw, int validate);
 PNAM_PUBLIC int pnam_adam_eigen(float* const* weights, const float* const* grads,
         float* const* moments, float* const* variances, const size_t* sizes,
         const double* rates, size_t groups, size_t step, double decay, double clip);
@@ -515,6 +532,56 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* session,
     const size_t* captures, const uint32_t* positions, const double* rates,
     size_t batches, size_t first_step, double seconds, double decay,
     double clip, int adamw, size_t* completed, size_t* skipped);
+
+
+typedef struct PnamHostCpu PnamHostCpu;
+/* Full native CPU training session; capture buffers and checkpoint views
+ * are retained by the caller. Mode is 0 static, 1 HyperA2, 2 FiLM. */
+PNAM_PUBLIC PnamHostCpu* pnam_host_cpu_create(int frames, int batch, int workers,
+    const int* channels, const float* scales, int activation, int mode,
+    const PnamHyper* lite, const PnamHyper* full, const PnamFilm* film,
+    int reuse, int fast_fft, float floor_dbfs, int residual, int convergence,
+    size_t spectral_cache_budget, int check_nonfinite, int wide_when_clipped);
+PNAM_PUBLIC void pnam_host_cpu_destroy(PnamHostCpu* session);
+PNAM_PUBLIC int pnam_host_cpu_bind(PnamHostCpu* session, int group,
+    float* const* params, float* const* moments, float* const* variances,
+    const size_t* sizes, size_t count, const float* contiguous);
+PNAM_PUBLIC int pnam_host_cpu_capture(PnamHostCpu* session, size_t index,
+    const float* input, const float* target, size_t max_start,
+    const float* controls, size_t control_count, const float* coefficients);
+PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* session, size_t capture,
+    const uint32_t* positions, size_t count, size_t step, double audio_rate,
+    double hyper_rate, double decay, double clip, int use_clip, int adamw);
+
+/* The host supplies its checkpoint-compatible RNG, not the batch policy.
+ * permutation contains the shuffled window indices, starts/counts the
+ * shuffled batches. The caller allocates all arrays (max sum(lengths)).
+ * A shuffle callback may report failure; its borrowed buffer is valid only
+ * during that call. */
+typedef int (*PnamTrainingShuffle)(size_t*, size_t, void*);
+PNAM_PUBLIC int pnam_training_batch_plan(const size_t* lengths, size_t captures,
+    size_t batch, int drop_last, PnamTrainingShuffle shuffle, void* context,
+    size_t* permutation, size_t* starts, size_t* counts, size_t* total);
+/* Callback returns 1 to proceed, 0 to stop, or <0 on host error.
+ * Loop return 1 denotes an orderly interruption, 0 normal completion. */
+typedef int (*PnamTrainingEpochCallback)(size_t, void*);
+PNAM_PUBLIC int pnam_training_epoch_loop(size_t start, PnamTrainingEpochCallback should_run,
+    PnamTrainingEpochCallback execute, void* context);
+/* The C++ dispatcher owns the per-epoch batch cursor. Native-compatible runs
+ * execute without entering the host; other batches invoke the fallback.
+ * The poll callback runs before the first block and at most every 250 ms.
+ * Fallback must write accepted=0 or 1. Native completion reports wall time,
+ * completed (including skips), and skipped. A null session is CPU/fallback.
+ * Nonresident captures are marked SIZE_MAX. */
+typedef int (*PnamTrainingPoll)(size_t, void*);
+typedef int (*PnamTrainingFallback)(size_t, size_t*, void*);
+typedef int (*PnamTrainingNativeProgress)(size_t, size_t, size_t, double, void*);
+PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCpu* cpu,
+    const size_t* captures, const uint32_t* positions, const double* rates,
+    size_t total, size_t batch, size_t first_step, double decay, double clip, int use_clip, int adamw,
+    PnamTrainingPoll poll, PnamTrainingFallback fallback, PnamTrainingNativeProgress progress,
+    void* context);
+
 PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* totals, int reset);
 
 #ifdef __cplusplus
