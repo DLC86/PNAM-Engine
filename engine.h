@@ -85,6 +85,7 @@ PNAM_PUBLIC int pnam_cpugrad_has_gpu(void);
 // library unchanged.
 // ---------------------------------------------------------------------------
 typedef struct PnamA2Kernel PnamA2Kernel;
+typedef struct PnamCpuPool PnamCpuPool;
 typedef struct PnamSpectral PnamSpectral;
 typedef struct PnamSpectralCache PnamSpectralCache;
 
@@ -103,6 +104,14 @@ PNAM_PUBLIC size_t a2_count(PnamA2Kernel* k);
 PNAM_PUBLIC int a2_forward(PnamA2Kernel* k, const float* weights, const float* input, float* output);
 PNAM_PUBLIC int a2_backward(PnamA2Kernel* k, const float* error, float* result);
 // factor multiplies (pred - target) into the output gradient.
+/* Dispatch independent A2 forward/backward tasks using a persistent native
+ * worker pool. Graph handles must be distinct and output arrays correctly
+ * sized according to each handle, as for individual a2_forward/backward. */
+PNAM_PUBLIC PnamCpuPool* pnam_cpu_pool_create(size_t workers);
+PNAM_PUBLIC void pnam_cpu_pool_destroy(PnamCpuPool* pool);
+PNAM_PUBLIC int pnam_cpu_pool_run(PnamCpuPool* pool, PnamA2Kernel* const* kernels,
+    const float* const* weights, const float* const* inputs, float* const* outputs,
+    size_t count, int backward);
 PNAM_PUBLIC int a2_mse(PnamA2Kernel* k, const float* weights, const float* input,
                        const float* target, float factor, float* gradient);
 
@@ -494,6 +503,18 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* session,
     size_t first_step, size_t captures, uint32_t windows, uint32_t stride,
     double seconds, double audio_rate, double hyper_rate, double decay, double clip,
     int adamw, size_t* completed);
+/* C++ allocation for shared parameters and moments. Caller must retain an
+ * owner for the lifetime of every non-owning view, then destroy exactly once. */
+PNAM_PUBLIC float* pnam_training_storage_create(size_t count);
+PNAM_PUBLIC void pnam_training_storage_destroy(float* data);
+
+/* Execute scheduled homogeneous resident batches, preserving exact input order.
+ * Stop after the time budget (at least one step); completed includes skipped
+ * nonfinite gradients, while Adam's update number advances only on success. */
+PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* session,
+    const size_t* captures, const uint32_t* positions, const double* rates,
+    size_t batches, size_t first_step, double seconds, double decay,
+    double clip, int adamw, size_t* completed, size_t* skipped);
 PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* totals, int reset);
 
 #ifdef __cplusplus

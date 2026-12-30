@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <iterator>
@@ -1233,6 +1234,7 @@ PNAM_PUBLIC int mrstft_count(PnamSpectral* s, int resolution) {
 // ---------------------------------------------------------------------------
 #ifndef PNAM_CPUGRAD_NO_GRAPH
 #include "GraphCpu.h"
+#include "WorkerPool.h"
 #include "GraphModel.h"
 #include "PnamA2.h"
 #ifndef PNAM_CPUGRAD_NO_GPU
@@ -1348,6 +1350,16 @@ struct PNAM_HIDDEN PnamA2Kernel {
     size_t count = 0;
 };
 
+struct PNAM_HIDDEN PnamCpuPool {
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    // Keep cpugrad's MIT worker pool, with OS scheduling as in the
+    // equivalent Python ThreadPoolExecutor (no extra affinity policy).
+    struct Worker { void PinThread() {} };
+    std::vector<std::unique_ptr<Worker>> workers;
+    std::unique_ptr<cpugrad::WorkerPoolT<Worker>> pool;
+#endif
+};
+
 extern "C" {
 
 PNAM_PUBLIC PnamA2Kernel* pnam_a2_create_ex(int channels, int frames, float scale,
@@ -1411,6 +1423,57 @@ PNAM_PUBLIC int a2_backward(PnamA2Kernel* k, const float* error, float* result) 
         return fail("built without the cpugrad graph (PNAM_CPUGRAD_NO_GRAPH)");
 #endif
     });
+}
+PNAM_PUBLIC PnamCpuPool* pnam_cpu_pool_create(size_t workers) {
+#if !defined(PNAM_CPUGRAD_NO_GRAPH)
+    try {
+        g_error.clear();
+        require(workers > 0 && workers <= 256, "invalid CPU worker count");
+        auto p = std::make_unique<PnamCpuPool>();
+        for (size_t i = 0; i < workers; ++i)
+            p->workers.push_back(std::make_unique<PnamCpuPool::Worker>());
+        p->pool = std::make_unique<cpugrad::WorkerPoolT<PnamCpuPool::Worker>>(p->workers);
+        return p.release();
+    } catch (const std::exception& ex) { g_error = ex.what(); return nullptr; }
+#else
+    (void)workers; fail("built without the cpugrad graph"); return nullptr;
+#endif
+}
+PNAM_PUBLIC void pnam_cpu_pool_destroy(PnamCpuPool* p) { delete p; }
+
+PNAM_PUBLIC int pnam_cpu_pool_run(PnamCpuPool* p, PnamA2Kernel* const* kernels,
+        const float* const* weights, const float* const* inputs, float* const* outputs,
+        size_t count, int backward) {
+#if !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]() -> int {
+        require(p && kernels && inputs && outputs && count && count <= 4096 &&
+                (backward || weights), "invalid CPU task batch");
+        // Each task must own its own forward state; otherwise two workers
+        // could mutate the same graph concurrently.
+        for (size_t i = 0; i < count; ++i) {
+            require(kernels[i] && inputs[i] && outputs[i] && (backward || weights[i]),
+                    "invalid CPU task operands");
+            for (size_t j = 0; j < i; ++j)
+                require(kernels[i] != kernels[j], "CPU task graph appears twice");
+        }
+        std::atomic<size_t> next{0};
+        std::vector<int> status(count, PNAM_OK);
+        p->pool->Run([&](PnamCpuPool::Worker&, size_t) {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                status[i] = backward ? a2_backward(kernels[i], inputs[i], outputs[i])
+                                     : a2_forward(kernels[i], weights[i], inputs[i], outputs[i]);
+            }
+        });
+        for (int rc : status)
+            if (rc != PNAM_OK) return fail("native CPU window task failed", rc);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)kernels; (void)weights; (void)inputs; (void)outputs; (void)count; (void)backward;
+    return fail("built without the cpugrad graph");
+#endif
 }
 PNAM_PUBLIC int a2_mse(PnamA2Kernel* k, const float* weights, const float* input,
                        const float* target, float factor, float* gradient) {
@@ -4325,6 +4388,52 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* p,
 #else
     (void)p; (void)firstStep; (void)captures; (void)windows; (void)stride; (void)seconds;
     (void)audioRate; (void)hyperRate; (void)decay; (void)clip; (void)adamw; (void)completed;
+    return fail("native host parametric step unavailable");
+#endif
+}
+// Native-owned training storage shared as non-owning views by the app.
+PNAM_PUBLIC float* pnam_training_storage_create(size_t count) {
+    try {
+        g_error.clear();
+        require(count && count <= std::numeric_limits<size_t>::max()/sizeof(float),
+                "invalid native training storage size");
+        return new float[count]();
+    } catch (const std::exception& ex) { g_error = ex.what(); return nullptr; }
+}
+PNAM_PUBLIC void pnam_training_storage_destroy(float* data) { delete[] data; }
+
+// Execute a bounded portion of an exact host-supplied epoch schedule.
+// The caller retains the canonical dataset shuffle / resume policy; no
+// Python dispatch, conditioner or optimizer calls occur between batches.
+PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
+        const size_t* captures, const uint32_t* positions, const double* rates,
+        size_t batches, size_t firstStep, double seconds, double decay,
+        double clip, int adamw, size_t* completed, size_t* skipped) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]() -> int {
+        require(p && captures && positions && rates && batches && firstStep &&
+                completed && skipped && isFinite(seconds) && seconds >= 0.,
+                "native scheduled batch arguments");
+        *completed = 0; *skipped = 0;
+        const size_t batch = size_t(p->engine->options.batch);
+        const auto started = GpuStepTiming::Clock::now();
+        do {
+            const size_t i = *completed;
+            const size_t step = firstStep + i - *skipped;
+            const int rc = pnam_host_parametric_step(p, captures[i],
+                positions + i*batch, batch, step, rates[2*i], rates[2*i+1],
+                decay, clip, adamw);
+            if (rc == PNAM_ERR_NONFINITE) ++*skipped;
+            else if (rc != PNAM_OK) return rc;
+            ++*completed;
+        } while (*completed < batches &&
+                 GpuStepTiming::ms(started, GpuStepTiming::Clock::now()) < seconds*1000.);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)captures; (void)positions; (void)rates; (void)batches;
+    (void)firstStep; (void)seconds; (void)decay; (void)clip; (void)adamw;
+    (void)completed; (void)skipped;
     return fail("native host parametric step unavailable");
 #endif
 }
