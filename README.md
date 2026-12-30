@@ -152,7 +152,10 @@ batch prefetch where compatible. Native FIR performs both convolution and
 adjoints using cached FFT geometry, without calling Python for each window.
 Short batches use their actual window count, including in the MRSTFT reduction.
 GPU sessions compute window-dependent segment ESR and level coefficients natively;
-heterogeneous losses use the native host loss with GPU acoustic adjoints. If a
+heterogeneous losses use the native host loss with GPU acoustic adjoints.
+Short fused GPU graphs are optional; if they do not fit, existing arenas and
+multi-device partitions are reused, padding only acoustic adjoints, never loss
+statistics. If a
 resident parameter optimizer cannot consume the geometry or loss, its parameters
 and Adam moments are synchronized once and subsequent updates remain native on
 the host. Legacy arithmetic and other unsupported combinations may still use

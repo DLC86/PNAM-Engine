@@ -4518,45 +4518,71 @@ struct PnamHostParametric {
             std::copy_n(target+positions[i],frames,y.data()+i*frames);
         }
         const bool spectral=c.coeffs[3]!=0.f;
-        const bool fused = count!=batch && !c.dynamicLoss && !hostIr && coeffs_homogeneous(c.coeffs.data(),int(count));
-        if(!fused && !irPool)irPool.reset(pnam_cpu_pool_create(size_t(batchWorkers)));
-        require(fused || bool(irPool),"native exceptional loss pool");
-        if(!fused && spectral)while(irSpectral.size()<count){
-            auto* state=mrstft_create_floor(int(frames),0,batchFloor);
-            require(state,"native exceptional spectral state");
-            irSpectral.emplace_back(state,mrstft_destroy);
-            require(!batchResidual || mrstft_enable_residual(state)==PNAM_OK,"native exceptional residual state");
-            irSpectralPtrs.push_back(state);
-        }
+        const bool wantFused=count!=batch && !c.dynamicLoss && !hostIr &&
+            coeffs_homogeneous(c.coeffs.data(),int(count));
+        const auto ensureLoss=[&]{
+            if(!irPool)irPool.reset(pnam_cpu_pool_create(size_t(batchWorkers)));
+            require(bool(irPool),"native exceptional loss pool");
+            if(spectral)while(irSpectral.size()<count){
+                auto* state=mrstft_create_floor(int(frames),0,batchFloor);
+                require(state,"native exceptional spectral state");
+                irSpectral.emplace_back(state,mrstft_destroy);
+                require(!batchResidual || mrstft_enable_residual(state)==PNAM_OK,"native exceptional residual state");
+                irSpectralPtrs.push_back(state);
+            }
+        };
         for(int side=0;side<2;++side)if(mask&(1u<<side)){
             auto* source=conditionerEngine(side);
             const int slot=source->packed?side:0;
             auto& cache=exceptional[side];
-            const auto [channels,activation,taps]=source->sideConfig[slot];
-            const bool hostFir=hostIr && irTail;
-            const size_t rawFrames=frames+(hostFir?irTail:0);
-            GpuSideBase* graph=nullptr;
-            if(size_t(source->options.batch)==count)graph=&sideAt(source,slot);
-            else{
-                if(!cache.context || cache.batch!=count){
-                    cache.context.reset();
-                    auto opts=source->options;opts.batch=int(count);opts.frames=int(rawFrames);
-                    if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
-                    else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
-                    sideAt(source,slot).copyTuningTo(*cache.context);
-                    if(taps)cache.context->setIrMode(true);
-                    cache.batch=count;
-                }
-                graph=cache.context.get();
-            }
             const auto* w=acoustic[side].data();
             auto& grad=gradients[side];
-            if(fused){graph->step(w,x.data(),y.data(),c.coeffs.data(),grad.data(),nullptr);continue;}
+            // Prefer a fused, exactly sized GPU graph for a short homogeneous
+            // batch on one device. On VRAM pressure use the existing graphs.
+            if(wantFused && size_t(source->options.batch)==batch){
+                if(cache.batch!=count){
+                    cache.context.reset();cache.batch=count;
+                    try{
+                        const auto [channels,activation,taps]=source->sideConfig[slot];
+                        auto opts=source->options;opts.batch=int(count);
+                        if(channels==3)cache.context=std::make_unique<GpuSide<3>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
+                        else cache.context=std::make_unique<GpuSide<8>>(*source->device,opts,int(count),source->sideHeadScale[slot],activation,taps);
+                        sideAt(source,slot).copyTuningTo(*cache.context);
+                        if(taps)cache.context->setIrMode(true);
+                    }catch(const std::exception&){cache.context.reset();}
+                }
+                if(cache.context){
+                    cache.context->step(w,x.data(),y.data(),c.coeffs.data(),grad.data(),nullptr);
+                    continue;
+                }
+            }
+            ensureLoss();
+            // The loss sees only valid windows, even when a GPU arena has
+            // spare batch slots. All extra adjoints remain exactly zero.
+            struct Run {GpuSideBase* graph;size_t offset,n,capacity;std::vector<float> input;};
+            std::vector<Run> runs;
+            const auto add=[&](PnamGpuEngine* e,int nativeSide,size_t offset,size_t capacity){
+                if(offset>=count)return;
+                const size_t n=std::min(capacity,count-offset);
+                Run r{&sideAt(e,nativeSide),offset,n,capacity,std::vector<float>(capacity*in,0.f)};
+                std::copy_n(x.data()+offset*in,n*in,r.input.data());
+                runs.push_back(std::move(r));
+            };
+            if(split){
+                for(auto& part:parts)if(part.side==side)add(part.engine,part.nativeSide,part.offset,part.batch);
+            }else add(source,slot,0,batch);
+            require(!runs.empty(),"native exceptional GPU partition");
+            const bool hostFir=hostIr && irTail;
+            const size_t rawFrames=frames+(hostFir?irTail:0);
             std::vector<float> raw(count*rawFrames),pred(count*frames),error(count*frames),dx(count*rawFrames);
-            graph->forward(w,x.data(),raw.data());
+            for(auto& r:runs){
+                std::vector<float> output(r.capacity*rawFrames);
+                r.graph->forward(w,r.input.data(),output.data());
+                std::copy_n(output.data(),r.n*rawFrames,raw.data()+r.offset*rawFrames);
+            }
             if(!hostFir)pred=raw;
             std::vector<std::unique_ptr<PnamFirFft>> ffts;
-            const size_t base=graph->count();
+            const size_t base=runs.front().graph->count();
             if(hostFir)for(size_t i=0;i<count;++i){
                 if(fftIr){
                     ffts.push_back(std::make_unique<PnamFirFft>(frames,irTail));
@@ -4566,8 +4592,8 @@ struct PnamHostParametric {
             const int rc=pnam_cpu_pool_loss(irPool.get(),pred.data(),y.data(),c.coeffs.data(),count,frames,
                 spectral?irSpectralPtrs.data():nullptr,convergence,error.data());
             if(rc!=PNAM_OK)return rc;
+            std::fill(grad.begin(),grad.end(),0.f);
             if(hostFir){
-                std::fill(grad.begin(),grad.end(),0.f);
                 std::vector<float> dh(irTail);
                 for(size_t i=0;i<count;++i){
                     std::fill(dh.begin(),dh.end(),0.f);
@@ -4576,8 +4602,13 @@ struct PnamHostParametric {
                         error.data()+i*frames,dx.data()+i*rawFrames,dh.data());
                     for(size_t j=0;j<irTail;++j)grad[base+j]+=dh[j];
                 }
-                graph->backward(w,x.data(),dx.data(),grad.data());
-            }else graph->backward(w,x.data(),error.data(),grad.data());
+            }else dx=error;
+            for(auto& r:runs){
+                std::vector<float> paddedError(r.capacity*rawFrames,0.f),partial(base,0.f);
+                std::copy_n(dx.data()+r.offset*rawFrames,r.n*rawFrames,paddedError.data());
+                r.graph->backward(w,r.input.data(),paddedError.data(),partial.data());
+                for(size_t j=0;j<base;++j)grad[j]+=partial[j];
+            }
         }
         return PNAM_OK;
     }
