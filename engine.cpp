@@ -8,9 +8,9 @@
 // The CPU conditioner MLP follows Bolt's
 // core/hypernet.h and ParaNAM's fast_cpu_model.py and remains GPL.
 // Standalone hidden activation math is imported from the MIT compute backend.
-// The MR-STFT, loss coefficient and Adam semantics follow ParaNAM's fast_cpu_loss.py /
-// native/fast_cpu. cpugrad/gpugrad themselves are MIT (Mike Oliphant) and
-// are used as headers, not copied.
+// Standalone ParaNAM MR-STFT, waveform coefficients, fixed-order Adam, FIR,
+// parameter packing and GPU Adam session are provided by the MIT compute backend.
+// The GPL-derived Eigen Adam and trainer orchestration remain here.
 //
 // Build flavours (CMake defines):
 //   PNAM_CPUGRAD_NO_GPU    no Vulkan SDK: GPU entry points report that
@@ -21,6 +21,11 @@
 #include "engine.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
+#include "PnamWaveformLoss.h"
+#include "PnamAdam.h"
+#include "PnamBatchMrStft.h"
+#include "FftTrainableFir.h"
+#include "TrainingParameterGroup.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +63,12 @@
 #define PNAM_HIDDEN __attribute__((visibility("hidden")))
 #endif
 
+static_assert(PNAM_COEFFS == cpugrad::pnam::kLossCoefficientCount);
+static_assert(int(PNAM_LOSS_MSE) == int(cpugrad::pnam::Loss_MSE));
+static_assert(int(PNAM_LOSS_SEGMENT_ESR) == int(cpugrad::pnam::Loss_SEGMENT_ESR));
+static_assert(int(PNAM_LOSS_DUAL_FILE_ESR) == int(cpugrad::pnam::Loss_DUAL_FILE_ESR));
+static_assert(int(PNAM_LOSS_DUAL_FILE_ESR_LEVEL) == int(cpugrad::pnam::Loss_DUAL_FILE_ESR_LEVEL));
+
 namespace {
 
 thread_local std::string g_error;
@@ -89,43 +100,7 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::invalid_argument(message);
 }
 
-// ---- Waveform/level output gradient for one window ------------------------
-// Adds coeffs[6] * (waveform + level) gradient into dOut (frames), given
-// pred/target. The MR-STFT term (coeffs[3]) is handled separately.
-void waveform_gradient(const float* pred, const float* target, size_t frames,
-                       const float* coeffs, float* dOut) {
-    const double whole = coeffs[6];
-    const float c0 = float(coeffs[0] * whole);
-    const float c1 = float(coeffs[1] * whole);
-    const float pre = coeffs[2];
-    for (size_t i = 0; i < frames; i++) {
-        const float e = pred[i] - target[i];
-        float g = c0 * e;
-        if (c1 != 0.f) {
-            // h[i] = e[i] - pre*e[i-1]; dOut += c1 * (h[i] - pre*h[i+1])
-            float h = e - (i ? pre * (pred[i - 1] - target[i - 1]) : 0.f);
-            // Pre-emphasis has frames-1 samples: h[0] is not in the loss.
-            float term = i ? h : 0.f;
-            if (i + 1 < frames) {
-                const float eNext = pred[i + 1] - target[i + 1];
-                term -= pre * (eNext - pre * e);
-            }
-            g += c1 * term;
-        }
-        dOut[i] += g;
-    }
-    if (coeffs[4] != 0.f) {
-        // RMS level: huber-clipped dB error, as fast_cpu_loss.waveform_gradient.
-        double predPower = 0;
-        for (size_t i = 0; i < frames; i++) predPower += double(pred[i]) * pred[i];
-        predPower = predPower / double(frames) + 1e-14;
-        const double targetPower = std::pow(10.0, double(coeffs[5]) / 10.0);
-        const double errorDb = 10.0 * (std::log10(predPower) - std::log10(targetPower));
-        const double huber = std::clamp(errorDb / 3.0, -1.0, 1.0);
-        const double factor = double(coeffs[4]) * whole * huber / predPower;
-        for (size_t i = 0; i < frames; i++) dOut[i] += float(factor * pred[i]);
-    }
-}
+using cpugrad::pnam::waveform_gradient;
 
 bool coeffs_valid(const float* coeffs, int batch) {
     for (int i = 0; i < batch * PNAM_COEFFS; i++)
@@ -142,48 +117,9 @@ bool coeffs_homogeneous(const float* coeffs, int batch) {
     return true;
 }
 
-size_t scheduled_count(const uint32_t* positions,size_t capacity) {
-    size_t count=0;
-    while(count<capacity && positions[count]!=UINT32_MAX)++count;
-    require(count>0,"empty native scheduled batch");
-    for(size_t i=count;i<capacity;++i)require(positions[i]==UINT32_MAX,"invalid native short batch padding");
-    return count;
-}
-void native_batch_coefficients(const float* base,float* coeffs,size_t count,size_t capacity,
-        size_t frames,int dynamicLoss,double floorDbfs,double levelWeight,
-        const float* targets,const uint32_t* positions) {
-    for(size_t i=0;i<count;++i){
-        auto* co=coeffs+i*PNAM_COEFFS;
-        std::copy_n(base,PNAM_COEFFS,co);
-        co[0]*=float(double(capacity)/count);co[1]*=float(double(capacity)/count);
-    }
-    if(!dynamicLoss)return;
-    require(targets && positions,"dynamic loss requires capture target");
-    const double threshold=std::pow(10.,floorDbfs/10.)*frames;
-    std::vector<double> power(count,0.);
-    size_t eligible=0;
-    for(size_t i=0;i<count;++i){
-        const auto* y=targets+positions[i];
-        for(size_t j=0;j<frames;++j)power[i]+=double(y[j])*y[j];
-        if(power[i]+(dynamicLoss==PNAM_LOSS_DUAL_FILE_ESR_LEVEL?1e-14*frames:0.)>=threshold)++eligible;
-    }
-    const double divisor=double(std::max(size_t(1),eligible));
-    for(size_t i=0;i<count;++i){
-        auto* co=coeffs+i*PNAM_COEFFS;
-        if(dynamicLoss==PNAM_LOSS_SEGMENT_ESR)
-            co[0]=power[i]>=threshold?float(2./(power[i]+1e-12)/divisor):0.f;
-        else{
-            co[4]=power[i]+1e-14*frames>=threshold?float(levelWeight*20./(3.*std::log(10.)*frames*divisor)):0.f;
-            co[5]=float(10.*std::log10(power[i]/frames+2e-14));
-        }
-    }
-}
-
-size_t count_nonfinite(const float* v, size_t n) {
-    size_t bad = 0;
-    for (size_t i = 0; i < n; i++) bad += !isFinite(v[i]);
-    return bad;
-}
+using cpugrad::pnam::scheduled_count;
+using cpugrad::pnam::native_batch_coefficients;
+using cpugrad::pnam::count_nonfinite;
 
 }  // namespace
 
@@ -223,21 +159,9 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     return caps;
 }
 
-PNAM_PUBLIC double pnam_grad_norm_sq(const float* g, size_t n, size_t* nonfinite_count) {
-    double total = 0;
-    size_t bad = 0;
-    for (size_t i = 0; i < n; i++) {
-        bad += !isFinite(g[i]);
-        total += double(g[i]) * g[i];
-    }
-    if (nonfinite_count) *nonfinite_count = bad;
-    return total;
-}
+PNAM_PUBLIC double pnam_grad_norm_sq(const float* g, size_t n, size_t* nonfinite_count) { return cpugrad::pnam::grad_norm_sq(g,n,nonfinite_count); }
 
-PNAM_PUBLIC double pnam_clip_scale(double norm_sq, double clip_val) {
-    if (!(clip_val > 0) || !isFinite(norm_sq)) return 1.0;
-    return std::min(1.0, clip_val / (std::sqrt(norm_sq) + 1e-6));
-}
+PNAM_PUBLIC double pnam_clip_scale(double norm_sq, double clip_val) { return cpugrad::pnam::clip_scale(norm_sq,clip_val); }
 
 // Adam/AdamW, same float operations as native/fast_cpu/adam.cpp (which
 // mirrors optimize() in fast_cpu_training.py bit for bit). No FMA
@@ -246,25 +170,7 @@ PNAM_PUBLIC double pnam_clip_scale(double norm_sq, double clip_val) {
 PNAM_PUBLIC void adam_update(float* w, const float* g, float* m, float* v, size_t n,
                              double scale, int wide, int mode, float decay, float shrink,
                              float step_size, float bias2) {
-    for (size_t i = 0; i < n; i++) {
-        float wi = w[i];
-        if (mode == 2) wi = wi * shrink;
-        float mi = m[i] * 0.9f, vi = v[i] * 0.999f;
-        if (wide) {
-            double gi = double(g[i]) * scale;
-            if (mode == 1) gi = gi + double(decay * wi);
-            mi = float(double(mi) + 0.1 * gi);
-            vi = float(double(vi) + (0.001 * gi) * gi);
-        } else {
-            float gi = g[i] * float(scale);
-            if (mode == 1) gi = gi + decay * wi;
-            mi = mi + 0.1f * gi;
-            vi = vi + (0.001f * gi) * gi;
-        }
-        m[i] = mi;
-        v[i] = vi;
-        w[i] = wi - (step_size * mi) / (std::sqrt(vi / bias2) + 1e-8f);
-    }
+    cpugrad::pnam::adam_update(w,g,m,v,n,scale,wide,mode,decay,shrink,step_size,bias2);
 }
 
 
@@ -272,31 +178,10 @@ PNAM_PUBLIC int pnam_adam_grouped(float* const* weights, const float* const* gra
         float* const* moments, float* const* variances, const size_t* sizes,
         const double* rates, size_t groups, size_t step, double decay,
         double clip, int use_clip, int wide_when_clipped, int adamw, int validate) {
-    return guard([&]() -> int {
-        require(weights && grads && moments && variances && sizes && rates && groups && step &&
-                isFinite(decay) && (!use_clip || isFinite(clip)), "invalid grouped Adam arguments");
-        double norm = 0.;
-        size_t bad = 0;
-        for (size_t i = 0; i < groups; ++i) {
-            require(weights[i] && grads[i] && moments[i] && variances[i] && sizes[i] && isFinite(rates[i]),
-                    "invalid grouped Adam operand");
-            if (use_clip || validate) {
-                size_t groupBad = 0;
-                norm += pnam_grad_norm_sq(grads[i],sizes[i],&groupBad);
-                bad += groupBad;
-            }
-        }
-        if (validate && bad) return fail("non-finite gradient", PNAM_ERR_NONFINITE);
-        // Match the existing host update: clipping is applied before
-        // coupled weight decay, while AdamW shrinks weights independently.
-        const double scale = use_clip ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.;
-        const float bias2 = float(1.-std::pow(.999,double(step)));
-        const double bias1 = 1.-std::pow(.9,double(step));
-        const int mode = adamw ? 2 : decay != 0. ? 1 : 0;
-        for (size_t i = 0; i < groups; ++i)
-            adam_update(weights[i], grads[i], moments[i], variances[i], sizes[i],
-                scale, wide_when_clipped && scale < 1., mode, float(decay),
-                float(1.-rates[i]*decay), float(rates[i]/bias1), bias2);
+    return guard([&]{
+        if (!cpugrad::pnam::adam_grouped(weights, grads, moments, variances, sizes, rates,
+                groups, step, decay, clip, use_clip, wide_when_clipped, adamw, validate))
+            return fail("non-finite gradient", PNAM_ERR_NONFINITE);
         return PNAM_OK;
     });
 }
@@ -342,73 +227,8 @@ PNAM_PUBLIC int pnam_waveform_coefficients(const float* targets, int batch, int 
                                            const PnamLossSettings* settings,
                                            const double* energies,
                                            const uint8_t* synthetic, float* coeffs) {
-    return guard([&]() -> int {
-        require(targets && settings && coeffs && batch > 0 && frames > 0,
-                "pnam_waveform_coefficients: invalid argument");
-        require(settings->mode >= PNAM_LOSS_MSE && settings->mode <= PNAM_LOSS_DUAL_FILE_ESR_LEVEL,
-                "pnam_waveform_coefficients: unknown waveform loss mode");
-        const bool dual = settings->mode >= PNAM_LOSS_DUAL_FILE_ESR;
-        require(!dual || energies, "dual-file ESR coefficients need per-window energies");
-        std::fill_n(coeffs, size_t(batch) * PNAM_COEFFS, 0.f);
-        for (int w = 0; w < batch; w++) coeffs[w * PNAM_COEFFS + 6] = 1.f;
-
-        auto isSynthetic = [&](int w) { return synthetic && synthetic[w]; };
-        if (settings->mode == PNAM_LOSS_SEGMENT_ESR) {
-            std::vector<double> power(batch);
-            int eligible = 0;
-            const double floorPower = double(frames) * std::pow(10.0, settings->segment_esr_min_rms_db / 10.0);
-            for (int w = 0; w < batch; w++) {
-                double p = 0;
-                const float* t = targets + size_t(w) * frames;
-                for (int i = 0; i < frames; i++) p += double(t[i]) * t[i];
-                power[w] = p;
-                eligible += !isSynthetic(w) && p >= floorPower;
-            }
-            require(eligible > 0, "segment ESR: no window above the RMS floor");
-            for (int w = 0; w < batch; w++) {
-                float& c0 = coeffs[w * PNAM_COEFFS];
-                if (isSynthetic(w)) c0 = float(2.0 / (double(batch) * frames));
-                else if (power[w] >= floorPower)
-                    c0 = float(2.0 / (power[w] + 1e-12) / eligible);
-            }
-            return PNAM_OK;
-        }
-        // Level eligibility spans the batch, as in waveform_coefficients.
-        int levelEligible = 0;
-        std::vector<double> meanPower(batch, 0);
-        if (settings->mode == PNAM_LOSS_DUAL_FILE_ESR_LEVEL) {
-            const double floorMean = std::pow(10.0, settings->rms_level_min_rms_dbfs / 10.0);
-            for (int w = 0; w < batch; w++) {
-                double p = 0;
-                const float* t = targets + size_t(w) * frames;
-                for (int i = 0; i < frames; i++) p += double(t[i]) * t[i];
-                meanPower[w] = p / frames;
-                levelEligible += !isSynthetic(w) && meanPower[w] >= floorMean;
-            }
-        }
-        for (int w = 0; w < batch; w++) {
-            float* c = coeffs + w * PNAM_COEFFS;
-            if (isSynthetic(w) || settings->mode == PNAM_LOSS_MSE) {
-                const double scale = (isSynthetic(w) && settings->mode != PNAM_LOSS_MSE)
-                                         ? 1.0 : settings->waveform_scale;
-                c[0] = float(2.0 * scale / (double(batch) * frames));
-                continue;
-            }
-            const double scale = settings->waveform_scale * settings->dual_waveform_scale;
-            const double raw = energies[2 * w], emph = energies[2 * w + 1];
-            require(raw > 0 && emph > 0 && isFinite(raw) && isFinite(emph),
-                    "dual-file ESR energies must be positive and finite");
-            c[0] = float(2.0 * settings->dual_raw_weight * scale / (raw * double(batch) * frames));
-            c[1] = float(2.0 * scale / (emph * double(batch) * (frames - 1)));
-            c[2] = float(settings->dual_pre_emphasis);
-            if (settings->mode == PNAM_LOSS_DUAL_FILE_ESR_LEVEL && levelEligible > 0) {
-                const double floorMean = std::pow(10.0, settings->rms_level_min_rms_dbfs / 10.0);
-                c[5] = float(10.0 * std::log10(meanPower[w] + 1e-14));
-                if (meanPower[w] >= floorMean)
-                    c[4] = float(settings->rms_level_weight * 20.0 /
-                                 (3.0 * std::log(10.0) * frames * levelEligible));
-            }
-        }
+    return guard([&]{
+        cpugrad::pnam::waveform_coefficients(targets, batch, frames, settings, energies, synthetic, coeffs);
         return PNAM_OK;
     });
 }
@@ -418,26 +238,9 @@ PNAM_PUBLIC int pnam_capture_loss_scales(const float* target, int frames,
                                          int snr_weighted, double noise_power,
                                          int synthetic, int synthetic_mute_reference_rms,
                                          double* out) {
-    return guard([&]() -> int {
-        require(target && out && frames > 0, "pnam_capture_loss_scales: invalid argument");
-        double total = 0;
-        for (int i = 0; i < frames; i++) total += double(target[i]) * target[i];
-        total /= frames;
-        const double reference = std::pow(10.0, -18.0 / 10.0);
-        if (synthetic && synthetic_mute_reference_rms) total = reference;
-        require(isFinite(total), "capture loss scales: non-finite target power");
-        double rms = 1.0;
-        if (rms_normalization)
-            rms = std::pow(reference / std::max(total, std::pow(10.0, -58.0 / 10.0)),
-                           rms_exponent / 2.0);
-        double reliability = 1.0;
-        if (snr_weighted && !synthetic && noise_power >= 0) {
-            require(isFinite(noise_power), "capture loss scales: invalid noise power");
-            reliability = total > 0 ? std::max(0.0, 1.0 - noise_power / total)
-                                    : (noise_power > 0 ? 0.0 : 1.0);
-        }
-        out[0] = rms * std::max(0.1, reliability);
-        out[1] = std::max(0.2, std::sqrt(reliability));
+    return guard([&]{
+        cpugrad::pnam::capture_loss_scales(target, frames, rms_normalization, rms_exponent,
+            snr_weighted, noise_power, synthetic, synthetic_mute_reference_rms, out);
         return PNAM_OK;
     });
 }
@@ -922,279 +725,9 @@ PNAM_PUBLIC int pnam_film_backward(PnamFilm* f, const float* grad_lite, const fl
 // ---------------------------------------------------------------------------
 namespace {
 
-template <typename T>
-void fft_inplace(std::vector<std::complex<T>>& a, bool inverse) {
-    const size_t n = a.size();
-    for (size_t i = 1, j = 0; i < n; i++) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
-    }
-    const double pi = 3.14159265358979323846;
-    for (size_t len = 2; len <= n; len <<= 1) {
-        const double angle = 2 * pi / double(len) * (inverse ? 1 : -1);
-        const std::complex<double> wlen(std::cos(angle), std::sin(angle));
-        for (size_t i = 0; i < n; i += len) {
-            // Recur the twiddle in double even for the float32 FFT:
-            // multiplying it in float drifts the phase over len/2 steps
-            // (~40x the spectrum error of correctly rounded twiddles at
-            // len=2048), and the MRSTFT derivative's 1/magnitude^2
-            // factor amplifies that drift at the window edges.  The
-            // data path stays in T; only the twiddle is rounded from
-            // the double recurrence.
-            std::complex<double> w(1, 0);
-            for (size_t k = 0; k < len / 2; k++) {
-                const std::complex<T> twiddle(T(w.real()), T(w.imag()));
-                const std::complex<T> u = a[i + k];
-                const std::complex<T> v = a[i + k + len / 2] * twiddle;
-                a[i + k] = u + v;
-                a[i + k + len / 2] = u - v;
-                w *= wlen;
-            }
-        }
-    }
-    if (inverse)
-        for (auto& v : a) v /= T(n);
-}
-
-// Real FFT of n samples -> bins 0..n/2 (re/im split), and its normalized
-// inverse, in double or float precision.
-struct RealFft {
-    size_t n;
-    bool fast;
-    RealFft(size_t n_, bool fast_) : n(n_), fast(fast_) {}
-    void forward(const float* time, float* re, float* im) const {
-        if (fast) run<float>(const_cast<float*>(time), re, im, false);
-        else run<double>(const_cast<float*>(time), re, im, false);
-    }
-    void inverse(const float* re, const float* im, float* time) const {
-        if (fast) run<float>(time, const_cast<float*>(re), const_cast<float*>(im), true);
-        else run<double>(time, const_cast<float*>(re), const_cast<float*>(im), true);
-    }
-    template <typename T>
-    void run(float* time, float* re, float* im, bool inverse) const {
-        std::vector<std::complex<T>> a(n);
-        if (inverse) {
-            for (size_t k = 0; k <= n / 2; k++) a[k] = {T(re[k]), T(im[k])};
-            for (size_t k = 1; k < n / 2; k++) a[n - k] = std::conj(a[k]);
-            fft_inplace(a, true);
-            for (size_t i = 0; i < n; i++) time[i] = float(a[i].real());
-        } else {
-            for (size_t i = 0; i < n; i++) a[i] = {T(time[i]), T(0)};
-            fft_inplace(a, false);
-            for (size_t k = 0; k <= n / 2; k++) {
-                re[k] = float(a[k].real());
-                im[k] = float(a[k].imag());
-            }
-        }
-    }
-};
-
-constexpr size_t kResolutions[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
-
-struct SpectralResolution {
-    size_t fft, hop, pad, count, bins;
-    std::vector<float> window, scaled, padded, frame, re, im;
-    std::vector<float> spectrumRe, spectrumIm, goal, centered;
-    std::vector<float> goalRe, goalIm, residualDiff;
-    RealFft engine;
-    float floorPower = 0.f;
-    bool residual = false;
-
-    SpectralResolution(size_t samples, size_t n, size_t step, size_t length, bool fast)
-        : fft(n), hop(step), pad(n / 2), count(samples / step + 1), bins(n / 2 + 1),
-          window(n, 0.f), scaled(n), padded(samples + n), frame(n), re(bins), im(bins),
-          spectrumRe(count * bins), spectrumIm(count * bins), goal(count * bins),
-          centered(samples + n), engine(n, fast) {
-        const double pi = 3.14159265358979323846;
-        const size_t left = (n - length) / 2;
-        for (size_t i = 0; i < length; i++)
-            window[left + i] = float(.5 - .5 * std::cos(2 * pi * double(i) / double(length)));
-        for (size_t i = 0; i < n; i++) scaled[i] = window[i] * float(n / 2);
-    }
-    void enableResidual() {
-        goalRe.assign(goal.size(), 0.f);
-        goalIm.assign(goal.size(), 0.f);
-        residualDiff.assign(goal.size(), 0.f);
-        residual = true;
-    }
-    void padSignal(const float* x, size_t samples) {
-        std::copy_n(x, samples, padded.data() + pad);
-        for (size_t i = 0; i < pad; i++) {
-            padded[i] = x[pad - i];
-            padded[pad + samples + i] = x[samples - 2 - i];
-        }
-    }
-    void transform(size_t f) {
-        const float* start = padded.data() + f * hop;
-        for (size_t k = 0; k < fft; k++) frame[k] = start[k] * window[k];
-        engine.forward(frame.data(), re.data(), im.data());
-    }
-    void prepareTarget(const float* target, size_t samples) {
-        padSignal(target, samples);
-        for (size_t f = 0; f < count; f++) {
-            transform(f);
-            for (size_t b = 0; b < bins; b++) {
-                const size_t i = f * bins + b;
-                if (residual) {
-                    goalRe[i] = re[b];
-                    goalIm[i] = im[b];
-                    goal[i] = float(std::sqrt(std::max(double(re[b]) * re[b] + double(im[b]) * im[b], 1e-8)));
-                } else {
-                    goal[i] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
-                }
-            }
-        }
-    }
-    void forward(const float* pred, const float* target, size_t samples, double* sums) {
-        padSignal(pred, samples);
-        if (residual) {
-            for (size_t i = 0; i < samples; i++) padded[pad + i] -= target[i];
-            for (size_t i = 0; i < pad; i++) {
-                padded[i] = padded[2 * pad - i];
-                padded[pad + samples + i] = padded[pad + samples - 2 - i];
-            }
-        }
-        double error = 0, energy = 0;
-        for (size_t f = 0; f < count; f++) {
-            transform(f);
-            for (size_t b = 0; b < bins; b++) {
-                const size_t i = f * bins + b;
-                float difference;
-                if (residual) {
-                    const double tr = goalRe[i], ti = goalIm[i], dr = re[b], di = im[b];
-                    const double pr = tr + dr, pi = ti + di;
-                    const double pe = pr * pr + pi * pi, te = tr * tr + ti * ti;
-                    const double pm = std::sqrt(std::max(pe, 1e-8));
-                    const double tm = std::sqrt(std::max(te, 1e-8));
-                    difference = residualDiff[i] = float(
-                        pe >= 1e-8 && te >= 1e-8
-                            ? (2 * (tr * dr + ti * di) + dr * dr + di * di) / (pm + tm)
-                            : pm - tm);
-                    spectrumRe[i] = float(pr);
-                    spectrumIm[i] = float(pi);
-                } else {
-                    spectrumRe[i] = re[b];
-                    spectrumIm[i] = im[b];
-                    const float magnitude = std::sqrt(std::max(re[b] * re[b] + im[b] * im[b], 1e-8f));
-                    difference = magnitude - goal[i];
-                }
-                error += double(difference) * difference;
-                energy += double(goal[i]) * goal[i];
-            }
-        }
-        sums[0] = error;
-        sums[1] = energy;
-    }
-    // Log-magnitude L1 sum for this window (for loss reporting).
-    double logMagSum() const {
-        double total = 0;
-        for (size_t i = 0; i < goal.size(); i++) {
-            const double p = std::max(double(spectrumRe[i]) * spectrumRe[i] +
-                                          double(spectrumIm[i]) * spectrumIm[i], 1e-8);
-            const double t = std::max(double(goal[i]) * goal[i], 1e-8);
-            total += std::abs(std::log(std::sqrt(t + floorPower)) -
-                              std::log(std::sqrt(p + floorPower)));
-        }
-        return total;
-    }
-    void backward(double norm, double goalNorm, double size, float* grad, size_t samples) {
-        std::fill(centered.begin(), centered.end(), 0.f);
-        const float inverseSize = float(1.0 / size);
-        const float convergence = norm ? float(1.0 / (norm * goalNorm)) : 0.f;
-        for (size_t f = 0; f < count; f++) {
-            for (size_t b = 0; b < bins; b++) {
-                const size_t i = f * bins + b;
-                const float energy = spectrumRe[i] * spectrumRe[i] + spectrumIm[i] * spectrumIm[i];
-                const float magnitude = std::sqrt(std::max(energy, 1e-8f));
-                const float difference = residual ? residualDiff[i] : magnitude - goal[i];
-                float derivative = float((difference > 0) - (difference < 0)) / magnitude * inverseSize;
-                if (floorPower > 0.f) {
-                    const float power = magnitude * magnitude;
-                    derivative *= power / (power + floorPower);
-                }
-                if (norm) derivative += difference * convergence;
-                derivative = energy < 1e-8f ? 0.f : derivative / magnitude;
-                const float pair = (b == 0 || b == bins - 1) ? 2.f : 1.f;
-                re[b] = spectrumRe[i] * derivative * pair;
-                im[b] = spectrumIm[i] * derivative * pair;
-            }
-            engine.inverse(re.data(), im.data(), frame.data());
-            float* out = centered.data() + f * hop;
-            for (size_t k = 0; k < fft; k++) out[k] += frame[k] * scaled[k];
-        }
-        for (size_t i = 0; i < samples; i++) grad[i] += centered[pad + i];
-        for (size_t j = 0; j < pad; j++) {
-            grad[1 + j] += centered[pad - 1 - j];
-            grad[samples - pad - 1 + j] += centered[samples + 2 * pad - 1 - j];
-        }
-    }
-};
-
-struct SpectralCacheImpl {
-    struct Entry {
-        std::vector<float> samples;
-        std::vector<std::vector<float>> goals, real, imag;
-        bool fast = false, residual = false;
-        size_t bytes() const {
-            size_t n = samples.size() * sizeof(float);
-            for (const auto* v : {&goals, &real, &imag})
-                for (const auto& g : *v) n += g.size() * sizeof(float);
-            return n;
-        }
-    };
-    using EntryPtr = std::shared_ptr<const Entry>;
-    size_t budget, used = 0, hits = 0, misses = 0;
-    std::mutex mutex;
-    std::list<std::pair<uint64_t, EntryPtr>> lru;
-    std::unordered_map<uint64_t, std::list<std::pair<uint64_t, EntryPtr>>::iterator> lookup;
-    explicit SpectralCacheImpl(size_t budget_) : budget(budget_) {}
-    static uint64_t key(const float* target, size_t n, bool fast, bool residual) {
-        uint64_t h = 14695981039346656037ull ^ (uint64_t(fast) | (uint64_t(residual) << 1) |
-                                                (uint64_t(n) << 8));
-        for (size_t i = 0; i < n; i++) {
-            uint32_t bits;
-            std::memcpy(&bits, target + i, sizeof(bits));
-            h = (h ^ bits) * 1099511628211ull;
-        }
-        return h;
-    }
-    EntryPtr find(uint64_t hash, const float* samples, size_t n, bool fast, bool residual) {
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = lookup.find(hash);
-        if (it != lookup.end()) {
-            const auto& e = it->second->second;
-            if (e->fast == fast && e->residual == residual && e->samples.size() == n &&
-                !std::memcmp(e->samples.data(), samples, n * sizeof(float))) {
-                hits++;
-                lru.splice(lru.begin(), lru, it->second);
-                return e;
-            }
-        }
-        misses++;
-        return {};
-    }
-    void insert(uint64_t hash, EntryPtr e) {
-        std::lock_guard<std::mutex> lock(mutex);
-        const size_t bytes = e->bytes();
-        if (bytes > budget) return;
-        auto found = lookup.find(hash);
-        if (found != lookup.end()) {
-            used -= found->second->second->bytes();
-            lru.erase(found->second);
-            lookup.erase(found);
-        }
-        while (!lru.empty() && used > budget - bytes) {
-            used -= lru.back().second->bytes();
-            lookup.erase(lru.back().first);
-            lru.pop_back();
-        }
-        lru.emplace_front(hash, std::move(e));
-        lookup[hash] = lru.begin();
-        used += bytes;
-    }
-};
+using cpugrad::pnam::SpectralResolution;
+using cpugrad::pnam::SpectralCacheImpl;
+using cpugrad::pnam::kResolutions;
 
 }  // namespace
 
@@ -1851,18 +1384,7 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
 // ---------------------------------------------------------------------------
 namespace {
 
-// Level-loss gradient only (added to dOut), one window.
-void level_gradient(const float* pred, size_t frames, const float* coeffs, float* dOut) {
-    if (coeffs[4] == 0.f) return;
-    double predPower = 0;
-    for (size_t i = 0; i < frames; i++) predPower += double(pred[i]) * pred[i];
-    predPower = predPower / double(frames) + 1e-14;
-    const double targetPower = std::pow(10.0, double(coeffs[5]) / 10.0);
-    const double errorDb = 10.0 * (std::log10(predPower) - std::log10(targetPower));
-    const double huber = std::clamp(errorDb / 3.0, -1.0, 1.0);
-    const double factor = double(coeffs[4]) * coeffs[6] * huber / predPower;
-    for (size_t i = 0; i < frames; i++) dOut[i] += float(factor * pred[i]);
-}
+using cpugrad::pnam::level_gradient;
 
 // stats[0..1] from host predictions; stats[2..3] from the summed gradient.
 void fill_stats(const float* preds, const float* targets, int batch, int frames,
@@ -2950,114 +2472,11 @@ struct GpuSide : GpuSideBase {
 
 #ifndef PNAM_CPUGRAD_NO_GPU
 #include "GpuAdam.h"
+#include "GpuAdamSession.h"
 #include "GpuConditioner.h"
 namespace {
 
-class GpuAdamSession {
-public:
-    GpuAdamSession(gpugrad::GpuDevice& device, const std::vector<size_t>& counts,
-                   const std::vector<float>& scales)
-        : context(device, 1, parameterCapacity(counts), stateCapacity(counts)) {
-        require(!counts.empty() && counts.size() == scales.size(),
-                "GPU Adam needs matching non-empty parameter blocks and scales");
-        size_t offset = 0;
-        for (size_t i = 0; i < counts.size(); ++i) {
-            require(counts[i] > 0 && counts[i] <= std::numeric_limits<uint32_t>::max(),
-                    "GPU Adam parameter block has an invalid size");
-            require(std::isfinite(scales[i]) && scales[i] >= 0.f,
-                    "GPU Adam parameter block has an invalid learning-rate scale");
-            weights.push_back(context.AllocateParameters(counts[i]));
-            gradients.push_back(context.AllocateParameters(counts[i]));
-            context.AddWeightGradient(weights.back(), gradients.back(), scales[i]);
-            offsets.push_back(offset);
-            offset += counts[i];
-        }
-        adam = std::make_unique<gpugrad::GpuAdam>(context);
-    }
-
-    void update(const float* w, const float* g, const float* scales, size_t step,
-                float learningRate, float gradientScale, float decay, float* updated, bool decoupled = true) {
-        require(updated, "GPU Adam update has no destination");
-        start(w, g, scales, step, learningRate, gradientScale, decay, decoupled);
-        finish(updated);
-    }
-
-    void start(const float* w, const float* g, const float* scales, size_t step,
-               float learningRate, float gradientScale, float decay, bool decoupled = true) {
-        require(!pending && w && g && scales && step > 0,
-                "GPU Adam update has a missing argument");
-        require(std::isfinite(learningRate) && learningRate >= 0.f &&
-                std::isfinite(gradientScale) && gradientScale >= 0.f &&
-                std::isfinite(decay) && decay >= 0.f,
-                "GPU Adam update has invalid settings");
-        for (size_t i = 0; i < weights.size(); ++i) {
-            const size_t n = weights[i].count;
-            require(std::isfinite(scales[i]) && scales[i] >= 0.f,
-                    "GPU Adam update has an invalid learning-rate scale");
-            std::copy_n(w + offsets[i], n, weights[i].host);
-            std::copy_n(g + offsets[i], n, gradients[i].host);
-        }
-        context.ParametersChanged();
-        context.Begin();
-        adam->SetLearningRateScales(std::span<const float>(scales, weights.size()));
-        adam->SetStep(step, learningRate, gradientScale, decay, .9f, .999f, 1e-8f, decoupled);
-        adam->Record();
-        context.RecordDownloadParameters();
-        context.SubmitStart();
-        pending = true;
-    }
-
-    void finish(float* updated) {
-        require(updated && pending, "GPU Adam needs a pending update and a destination");
-        context.Finish();
-        pending = false;
-        for (size_t i = 0; i < weights.size(); ++i)
-            std::copy_n(weights[i].host, weights[i].count, updated + offsets[i]);
-    }
-
-    void setState(const float* state) {
-        require(state && !pending, "GPU Adam state cannot be set while an update is pending");
-        size_t offset = 0;
-        for (size_t i = 0; i < weights.size(); ++i) {
-            const size_t n = 2 * weights[i].count;
-            adam->SetState(i, std::span<const float>(state + offset, n));
-            offset += n;
-        }
-    }
-
-    void getState(float* state) {
-        require(state && !pending, "GPU Adam state cannot be read while an update is pending");
-        context.Begin();
-        adam->RecordStateDownload();
-        context.Submit();
-        size_t offset = 0;
-        for (size_t i = 0; i < weights.size(); ++i) {
-            const auto block = adam->ReadState(i);
-            std::copy(block.begin(), block.end(), state + offset);
-            offset += block.size();
-        }
-    }
-
-private:
-    static size_t parameterCapacity(const std::vector<size_t>& counts) {
-        size_t total = 0;
-        for (size_t n : counts) total += 2 * n;
-        // GpuTrainingContext aligns every parameter block; leave ample room
-        // for device-specific uniform-buffer alignment without changing data.
-        return total + 512 * counts.size() + 16;
-    }
-    static size_t stateCapacity(const std::vector<size_t>& counts) {
-        size_t total = 48;  // GpuAdam settings and alignment slack
-        for (size_t n : counts) total += (2 * n + 15) & ~size_t(15);
-        return total;
-    }
-
-    gpugrad::GpuTrainingContext context;
-    std::vector<gpugrad::GpuParameters> weights, gradients;
-    std::vector<size_t> offsets;
-    std::unique_ptr<gpugrad::GpuAdam> adam;
-    bool pending = false;
-};
+using gpugrad::GpuAdamSession;
 
 
 }  // namespace
@@ -4321,69 +3740,8 @@ PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* gl
  * validation and checkpoints. Temporary weights and gradients live here. */
 // Reusable linear-convolution FFT for trainable IR. The acoustic signal and
 // filter transforms are shared by both adjoints. Padding prevents circular aliasing.
-struct PnamFirFft {
-    size_t frames, tail, n=1;
-    std::vector<std::complex<double>> signal, filter, error, work, roots;
-    std::vector<size_t> reverse;
-    std::vector<float> raw, weights;
-    bool valid=false, direct=false;
-    PnamFirFft(size_t f,size_t t):frames(f),tail(t) {
-        while(n<frames+2*tail)n*=2;
-        signal.resize(n);filter.resize(n);error.resize(n);work.resize(n);
-        roots.resize(n/2);reverse.resize(n);
-        constexpr double pi=3.14159265358979323846;
-        for(size_t k=0;k<n/2;++k)roots[k]=std::polar(1.,-2*pi*double(k)/double(n));
-        for(size_t i=1,j=0;i<n;++i){
-            size_t bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;reverse[i]=j;
-        }
-        raw.resize(frames+tail);weights.resize(tail);
-    }
-    void transform(std::vector<std::complex<double>>& a,bool inverse) const {
-        for(size_t i=1;i<n;++i)if(i<reverse[i])std::swap(a[i],a[reverse[i]]);
-        for(size_t len=2;len<=n;len<<=1){
-            const size_t stride=n/len;
-            for(size_t i=0;i<n;i+=len)for(size_t k=0;k<len/2;++k){
-                const auto w=inverse?std::conj(roots[k*stride]):roots[k*stride];
-                const auto u=a[i+k],v=a[i+k+len/2]*w;
-                a[i+k]=u+v;a[i+k+len/2]=u-v;
-            }
-        }
-        if(inverse)for(auto& v:a)v/=double(n);
-    }
-    void forward(const float* x,const float* w,float* out) {
-        std::copy_n(x,raw.size(),raw.data());std::copy_n(w,tail,weights.data());
-        direct=count_nonfinite(x,raw.size()) || count_nonfinite(w,tail);
-        if(direct)cpugrad::DirectFirForward(x,w,tail,frames,out);
-        else {
-            std::fill(signal.begin(),signal.end(),std::complex<double>{});
-            std::fill(filter.begin(),filter.end(),std::complex<double>{});
-            for(size_t i=0;i<raw.size();++i)signal[i]=x[i];
-            filter[0]=1.;for(size_t i=0;i<tail;++i)filter[i+1]=w[i];
-            transform(signal,false);transform(filter,false);
-            for(size_t i=0;i<n;++i)work[i]=signal[i]*filter[i];
-            transform(work,true);
-            for(size_t i=0;i<frames;++i)out[i]=float(work[i+tail].real());
-        }
-        valid=true;
-    }
-    void backward(const float* grad,float* dx,float* dh) {
-        require(valid,"trainable IR FFT backward requires forward");
-        if(direct || count_nonfinite(grad,frames)) {
-            std::fill_n(dh,tail,0.f);
-            cpugrad::DirectFirBackward(raw.data(),weights.data(),tail,frames,grad,dx,dh);
-            return;
-        }
-        std::fill(error.begin(),error.end(),std::complex<double>{});
-        for(size_t i=0;i<frames;++i)error[i]=grad[i];
-        transform(error,false);
-        for(size_t i=0;i<n;++i)work[i]=error[i]*std::conj(filter[i]);
-        transform(work,true);
-        for(size_t i=0;i<tail;++i)dx[i]=float(work[n-tail+i].real());
-        for(size_t i=0;i<frames;++i)dx[tail+i]=float(work[i].real());
-        for(size_t i=0;i<n;++i)work[i]=signal[i]*std::conj(error[i]);
-        transform(work,true);
-        for(size_t i=0;i<tail;++i)dh[i]=float(work[tail-1-i].real());
-    }
+struct PnamFirFft : cpugrad::pnam::FftTrainableFir {
+    using FftTrainableFir::FftTrainableFir;
 };
 extern "C" {
 PNAM_PUBLIC PnamFirFft* pnam_fir_fft_create(size_t frames,size_t taps) {
@@ -4402,53 +3760,7 @@ PNAM_PUBLIC int pnam_fir_fft_backward(PnamFirFft* p,const float* grad,float* dx,
 }
 }
 
-struct PnamTrainingGroup {
-    std::vector<float*> params, moments, variances;
-    std::vector<size_t> sizes;
-    std::vector<float> packed, gradient;
-    const float* direct = nullptr;
-    std::vector<const float*> gradPtrs;
-    bool bound = false;
-    void bind(float* const* p, float* const* m, float* const* v,
-              const size_t* n, size_t count, size_t expected) {
-        require(p && m && v && n && count && count <= 1024, "invalid native parametric group");
-        size_t total = 0;
-        for (size_t i = 0; i < count; ++i) {
-            require(p[i] && m[i] && v[i] && n[i] && n[i] <= expected-total,
-                    "native parametric group shape");
-            total += n[i];
-        }
-        require(total == expected, "native parametric parameter count mismatch");
-        params.assign(p, p+count); moments.assign(m, m+count); variances.assign(v, v+count);
-        sizes.assign(n, n+count);
-        direct = nullptr;
-        packed.resize(total); gradient.resize(total); gradPtrs.resize(count);
-        size_t pos = 0;
-        for (size_t i = 0; i < count; ++i) {
-            gradPtrs[i] = gradient.data()+pos; pos += sizes[i];
-        }
-        bound = true;
-    }
-    void useContiguous(const float* data, size_t count) {
-        require(bound && data && count == gradient.size(), "native contiguous parameter count");
-        size_t pos = 0;
-        for (size_t i = 0; i < sizes.size(); ++i) {
-            require(params[i] == data+pos, "native contiguous parameter layout");
-            pos += sizes[i];
-        }
-        direct = data;
-    }
-    const float* data() const { return direct ? direct : packed.data(); }
-    void gather() {
-        if (!direct) {
-            size_t pos = 0;
-            for (size_t i = 0; i < sizes.size(); ++i) {
-                std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
-            }
-        }
-        std::fill(gradient.begin(), gradient.end(), 0.f);
-    }
-};
+using PnamTrainingGroup = cpugrad::pnam::TrainingParameterGroup;
 
 struct PnamHostParametric {
     bool legacyClock=false,strictFinite=false;

@@ -3,7 +3,7 @@ project(paranam_cpugrad LANGUAGES C CXX)
 
 # Standalone PNAM-Engine can fetch the exact MIT compute backend. An embedding
 # build (ParaNAM Trainer) may supply its already checked-out pinned tree.
-set(PNAM_COMPUTE_PIN "28c1cc6f3328c8a12f45bae9d0562f7c1a6cacc3")
+set(PNAM_COMPUTE_PIN "83fc29bb071d7ffa2c07272d4725cd5c0765cb2d")
 set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of the ParaNAM cpugrad fork at the pinned revision")
 if(NOT CPUGRAD_DIR)
   include(FetchContent)
@@ -17,7 +17,7 @@ if(NOT CPUGRAD_DIR)
   endif()
   set(CPUGRAD_DIR "${pnam_compute_SOURCE_DIR}")
 endif()
-if(NOT EXISTS "${CPUGRAD_DIR}/cpugrad/PnamA2.h" OR NOT EXISTS "${CPUGRAD_DIR}/cpugrad/ConditionerActivation.h" OR NOT EXISTS "${CPUGRAD_DIR}/CMakeLists.txt")
+if(NOT EXISTS "${CPUGRAD_DIR}/cpugrad/PnamA2.h" OR NOT EXISTS "${CPUGRAD_DIR}/cpugrad/ConditionerActivation.h" OR NOT EXISTS "${CPUGRAD_DIR}/cpugrad/PnamAdam.h" OR NOT EXISTS "${CPUGRAD_DIR}/CMakeLists.txt")
   message(FATAL_ERROR "The pinned MIT cpugrad checkout is required")
 endif()
 if(PARANAM_CPUGRAD_PIN AND NOT PARANAM_CPUGRAD_PIN STREQUAL PNAM_COMPUTE_PIN)
