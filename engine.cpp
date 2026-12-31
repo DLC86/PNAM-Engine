@@ -5,20 +5,21 @@
 // GPU shared-weight layout / split MR-STFT step adapted from Bolt's
 // core/gpu_a2.h (GPL-3.0, by the Bolt authors). The native trainer also
 // follows the nam-cpu-trainer paths (GPL-3.0, Mike Oliphant).
-// The CPU conditioner math follows Bolt's
-// core/hypernet.h and ParaNAM's fast_cpu_model.py. The MR-STFT, loss
-// coefficient and Adam semantics follow ParaNAM's fast_cpu_loss.py /
+// The CPU conditioner MLP follows Bolt's
+// core/hypernet.h and ParaNAM's fast_cpu_model.py and remains GPL.
+// Standalone hidden activation math is imported from the MIT compute backend.
+// The MR-STFT, loss coefficient and Adam semantics follow ParaNAM's fast_cpu_loss.py /
 // native/fast_cpu. cpugrad/gpugrad themselves are MIT (Mike Oliphant) and
 // are used as headers, not copied.
 //
 // Build flavours (CMake defines):
 //   PNAM_CPUGRAD_NO_GPU    no Vulkan SDK: GPU entry points report that
 //                          clearly instead of pretending to run.
-//   PNAM_CPUGRAD_NO_GRAPH  no cpugrad headers: only the host-side pieces
+//   PNAM_CPUGRAD_NO_GRAPH  no cpugrad graph: only the host-side pieces
 //                          (conditioners, losses, MR-STFT, Adam) build.
 //                          Used for syntax/host testing; never shipped.
 #include "engine.h"
-#include "learned_activation.h"
+#include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 
 #include <algorithm>
@@ -450,33 +451,6 @@ PNAM_PUBLIC int pnam_capture_loss_scales(const float* target, int frames,
 // ---------------------------------------------------------------------------
 namespace {
 
-// Wire-compatible conditioner activation codes: nonnegative values are the
-// historical LeakyReLU slope; -1..-8 fixed, -9..-14 learned activations. 
-inline bool validConditionerActivation(float code) {
-    return std::isfinite(code) && (code >= 0 || (code >= -14 && std::floor(code) == code));
-}
-inline std::pair<float,float> conditionerActivation(float x, float code) {
-    if (code >= 0) return {x > 0 ? x : code*x, x > 0 ? 1.f : code};
-    const auto sigmoid = [](float t) { const float e = std::exp(-std::abs(t)); return t >= 0 ? 1.f/(1.f+e) : e/(1.f+e); };
-    const auto softplus = [](float t) { return std::max(t,0.f)+std::log1p(std::exp(-std::abs(t))); };
-    switch (int(code)) {
-    case -1: { float s=sigmoid(x); return {x*s,s+x*s*(1-s)}; }
-    case -2: return {softplus(x),sigmoid(x)};
-    case -3: { float t=std::tanh(.7978845608028654f*(x+.044715f*x*x*x)); return {.5f*x*(1+t),.5f*(1+t+x*(1-t*t)*.7978845608028654f*(1+3*.044715f*x*x))}; }
-    case -4: { float t=std::tanh(x); return {t,1-t*t}; }
-    case -5: {
-        constexpr float a=2.45550750702956f,b=.893229853513558f,c=.821226666969744f,e=2.44506634652299f,f=.814642734961073f;
-        const float ax=std::abs(x),x2=x*x,p=a+a*ax+(b+c*ax)*x2,g=ax+f*x2,d=e+(e+x2)*g;
-        const float dn=a+2*a*ax+3*b*x2+4*c*x2*ax,xdd=2*x2*g+(e+x2)*(ax+2*f*x2);
-        return {x*p/d,(dn*d-p*xdd)/(d*d)};
-    }
-    case -6: { float t=std::tanh(softplus(x)); return {x*t,t+x*(1-t*t)*sigmoid(x)}; }
-    case -7: return x>0 ? std::pair<float,float>{x,1.f} : std::pair<float,float>{std::expm1(x),std::exp(x)};
-    case -8: return {std::sin(x),std::cos(x)};
-    default: return {0.f,0.f}; // invalid codes rejected at creation
-    }
-}
-
 struct Mlp {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     using Mat = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>;
@@ -493,7 +467,7 @@ struct Mlp {
         size_t n = 0;
         for (size_t l = 0; l + 1 < widths.size(); l++)
             n += size_t(widths[l + 1]) * widths[l] + widths[l + 1]
-                + (l+2<widths.size()?pnam_learned::count(slope):0);
+                + (l+2<widths.size()?cpugrad::conditioner::learnedCount(slope):0);
         return n;
     }
     int inputCount() const { return widths.empty() ? 0 : widths.front(); }
@@ -527,12 +501,12 @@ struct Mlp {
                 y[o] = float(acc);
             }
             if (l + 1 < layers) {
-                if (const int n=pnam_learned::count(slope); n) {
+                if (const int n=cpugrad::conditioner::learnedCount(slope); n) {
                     auto& deriv=inputs[layers+l];
                     auto& dp=inputs[2*layers+l];
                     deriv.resize(outN); dp.resize(size_t(outN)*n);
                     for(int i=0;i<outN;++i) {
-                        auto r=pnam_learned::evaluate(y[i],slope,params+pos);
+                        auto r=cpugrad::conditioner::learned(y[i],slope,params+pos);
                         y[i]=r.value; deriv[i]=r.dx;
                         std::copy_n(r.dp,n,dp.data()+size_t(i)*n);
                     }
@@ -543,7 +517,7 @@ struct Mlp {
                     auto& deriv = inputs[layers+l];
                     deriv.resize(outN);
                     for (int i=0;i<outN;++i) {
-                        auto [value,gradient]=conditionerActivation(y[i],slope);
+                        auto [value,gradient]=cpugrad::conditioner::fixed(y[i],slope);
                         y[i]=value; deriv[i]=gradient;
                     }
                 }
@@ -564,7 +538,7 @@ struct Mlp {
         for (size_t l = 0; l < layers; l++) {
             offsets[l] = pos;
             pos += size_t(widths[l + 1]) * widths[l] + widths[l + 1]
-                + (l+1<layers?pnam_learned::count(slope):0);
+                + (l+1<layers?cpugrad::conditioner::learnedCount(slope):0);
         }
         for (size_t li = layers; li-- > 0;) {
             const int in = widths[li], outN = widths[li + 1];
@@ -595,7 +569,7 @@ struct Mlp {
             }
             // x is the previous layer's output: same sign as its input when
             // slope > 0; with slope 0, x == 0 exactly where it was clamped.
-            if (const int n=pnam_learned::count(slope); n) {
+            if (const int n=cpugrad::conditioner::learnedCount(slope); n) {
                 float* dp=gradParams+offsets[li]-n;
                 const auto& d=inputs[2*layers+li-1];
                 for(int i=0;i<in;++i) for(int j=0;j<n;++j)
@@ -768,7 +742,7 @@ PNAM_PUBLIC PnamHyper* pnam_hyper_create(int count, const int* widths, int num_w
         g_error.clear();
         require(count > 0, "hyper: count must be positive");
         check_widths(widths, num_widths, true);
-        require(validConditionerActivation(slope), "hyper: invalid conditioner activation code");
+        require(cpugrad::conditioner::validCode(slope), "hyper: invalid conditioner activation code");
         auto h = std::make_unique<PnamHyper>();
         h->count = count;
         if (num_widths > 0) h->mlp.widths.assign(widths, widths + num_widths);
@@ -865,7 +839,7 @@ PNAM_PUBLIC PnamFilm* pnam_film_create(int full_count, int lite_count, const int
                 "film: invalid counts");
         require(lite_count == 0 || lite_index, "film: lite index missing");
         check_widths(widths, num_widths, false);
-        require(validConditionerActivation(slope), "film: invalid conditioner activation code");
+        require(cpugrad::conditioner::validCode(slope), "film: invalid conditioner activation code");
         require(num_gamma >= 0 && num_beta >= 0, "film: negative modulation count");
         require((num_gamma == 0 || (gamma_index && gamma_slot)) &&
                 (num_beta == 0 || (beta_index && beta_slot)), "film: modulation arrays missing");
