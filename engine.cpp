@@ -217,7 +217,7 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     caps |= 1;
 #endif
 #ifndef PNAM_CPUGRAD_NO_GPU
-    caps |= 2 | 4 | 32 | 64;  // GPU direct and residual MR-STFT split steps
+    caps |= 2 | 4 | 32 | 64 | 128;  // GPU MR-STFT and fixed-order packed/FP16 training
 #endif
     return caps;
 }
@@ -2075,8 +2075,12 @@ struct GpuSide : GpuSideBase {
         model.SetHeadScale(headScale);
         const char* levelSetting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
         deviceLevel = levelSetting && std::strcmp(levelSetting, "1") == 0;
-        context.SetHalfMemory(options.half && !options.deterministic);
-        if (options.deterministic) context.SetFullBarriers(true);
+        // Determinism is a property of the reduction order, not the storage
+        // precision or unnecessary barriers between independent dispatches.
+        // Both conventional FP16/FP32 graphs have fixed reduction trees.
+        context.SetHalfMemory(options.half != 0);
+        if (const char* fullBarriers = std::getenv("CPUGRAD_GPU_FULL_BARRIERS"))
+            context.SetFullBarriers(std::strcmp(fullBarriers, "1") == 0);
         firstBlock = context.GetGradientBlocks().size();
         model.SetTrainingContext(&context);
         endBlock = context.GetGradientBlocks().size();
@@ -2332,7 +2336,7 @@ struct GpuSide : GpuSideBase {
         if (!usingResidentOffsets) stepRecordingValid = false;
         usingResidentOffsets = true;
         referenceCompatible = referenceShadersEnabled && !residentHalf && !spectraCacheEnabled &&
-            !options.mrstft_residual && !irTail && !options.deterministic;
+            !options.mrstft_residual && !irTail;
         const auto streamed = uint32_t(streamedSamples());
         if (referenceCompatible) {
             referenceShift = offsets[1] - offsets[0]; // uint32 wrap is intentional (same as Bolt)
@@ -4865,7 +4869,7 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
 #if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
     try {
         g_error.clear();
-        require(e && mask && mask <= 3 && !e->options.deterministic &&
+        require(e && mask && mask <= 3 &&
                 ((mask == 3 && e->packed && e->sides.size() == 2) ||
                  (mask != 3 && !e->packed && e->sides.size() == 1)),
                 "native parametric step requires one packed or single-width GPU engine");
@@ -4873,12 +4877,16 @@ PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
                 "native parametric conditioner layout");
         auto p = std::make_unique<PnamHostParametric>();
         p->engine = e; p->mask = mask;p->batch=e->options.batch;p->frames=e->options.frames;
+        p->deterministic = e->options.deterministic != 0;
+        // Keep the fixed-order scalar conditioner and Adam in deterministic
+        // sessions, even when both acoustic graphs share a submission.
+        p->wide = p->deterministic;
         if (film) {
             p->film = std::make_unique<PnamFilm>(*film);
-            p->film->mlp.eigen = true;
+            p->film->mlp.eigen = !p->deterministic;
         } else {
-            if (lite) { p->hyper[0] = std::make_unique<PnamHyper>(*lite); p->hyper[0]->mlp.eigen = true; }
-            if (full) { p->hyper[1] = std::make_unique<PnamHyper>(*full); p->hyper[1]->mlp.eigen = true; }
+            if (lite) { p->hyper[0] = std::make_unique<PnamHyper>(*lite); p->hyper[0]->mlp.eigen = !p->deterministic; }
+            if (full) { p->hyper[1] = std::make_unique<PnamHyper>(*full); p->hyper[1]->mlp.eigen = !p->deterministic; }
         }
         for (int side = 0; side < 2; ++side) {
             if (!(mask & (1u<<side))) continue;

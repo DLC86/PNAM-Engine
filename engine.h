@@ -71,7 +71,7 @@ PNAM_PUBLIC const char* pnam_cpugrad_version(void);
 PNAM_PUBLIC const char* pnam_last_error(void);
 // Bitmask of compiled-in capabilities: 1 CPU graph, 2 GPU (gpugrad),
 // 4 per-window GPU path, 8 conditioner, 16 trainable IR, 32 direct GPU MR-STFT,
-// 64 residual GPU MR-STFT.
+// 64 residual GPU MR-STFT, 128 fixed-order packed/FP16 GPU training.
 PNAM_PUBLIC uint32_t pnam_capabilities(void);
 // 1 when this build links gpugrad (Vulkan GPU backend), 0 for a CPU-only
 // build (PNAM_CPUGRAD_NO_GPU). The Kaggle/Colab cloud probe uses it to
@@ -301,7 +301,7 @@ typedef struct {
     int frames;
     int half;               // 16-bit activations/gradients (fp16/bf16)
     int device_index;       // -1 = gpugrad's default pick
-    int deterministic;      // fixed reduction order; forces half off
+    int deterministic;      // fixed reduction order; respects half storage
     int check_nonfinite;    // PNAM_ERR_NONFINITE on non-finite gradient
     float mrstft_floor_dbfs;  // -300 = no floor
     int mrstft_residual;    // select residual FFT for the spectral loss
