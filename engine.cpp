@@ -449,6 +449,33 @@ PNAM_PUBLIC int pnam_capture_loss_scales(const float* target, int frames,
 // ---------------------------------------------------------------------------
 namespace {
 
+// Wire-compatible conditioner activation codes: nonnegative values are the
+// historical LeakyReLU slope; -1..-8 are the named fixed activations.
+inline bool validConditionerActivation(float code) {
+    return std::isfinite(code) && (code >= 0 || (code >= -8 && std::floor(code) == code));
+}
+inline std::pair<float,float> conditionerActivation(float x, float code) {
+    if (code >= 0) return {x > 0 ? x : code*x, x > 0 ? 1.f : code};
+    const auto sigmoid = [](float t) { const float e = std::exp(-std::abs(t)); return t >= 0 ? 1.f/(1.f+e) : e/(1.f+e); };
+    const auto softplus = [](float t) { return std::max(t,0.f)+std::log1p(std::exp(-std::abs(t))); };
+    switch (int(code)) {
+    case -1: { float s=sigmoid(x); return {x*s,s+x*s*(1-s)}; }
+    case -2: return {softplus(x),sigmoid(x)};
+    case -3: { float t=std::tanh(.7978845608028654f*(x+.044715f*x*x*x)); return {.5f*x*(1+t),.5f*(1+t+x*(1-t*t)*.7978845608028654f*(1+3*.044715f*x*x))}; }
+    case -4: { float t=std::tanh(x); return {t,1-t*t}; }
+    case -5: {
+        constexpr float a=2.45550750702956f,b=.893229853513558f,c=.821226666969744f,e=2.44506634652299f,f=.814642734961073f;
+        const float ax=std::abs(x),x2=x*x,p=a+a*ax+(b+c*ax)*x2,g=ax+f*x2,d=e+(e+x2)*g;
+        const float dn=a+2*a*ax+3*b*x2+4*c*x2*ax,xdd=2*x2*g+(e+x2)*(ax+2*f*x2);
+        return {x*p/d,(dn*d-p*xdd)/(d*d)};
+    }
+    case -6: { float t=std::tanh(softplus(x)); return {x*t,t+x*(1-t*t)*sigmoid(x)}; }
+    case -7: return x>0 ? std::pair<float,float>{x,1.f} : std::pair<float,float>{std::expm1(x),std::exp(x)};
+    case -8: return {std::sin(x),std::cos(x)};
+    default: return {0.f,0.f}; // invalid codes rejected at creation
+    }
+}
+
 struct Mlp {
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     using Mat = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>;
@@ -474,7 +501,7 @@ struct Mlp {
     void forward(const float* params, const float* controls,
                  std::vector<std::vector<float>>& inputs, float* out) const {
         const size_t layers = widths.size() - 1;
-        inputs.assign(layers, {});
+        inputs.assign(2*layers, {});
         std::vector<float> x(controls, controls + widths[0]);
         size_t pos = paramOffset;
         for (size_t l = 0; l < layers; l++) {
@@ -497,8 +524,18 @@ struct Mlp {
                 for (int i = 0; i < in; i++) acc += double(row[i]) * x[i];
                 y[o] = float(acc);
             }
-            if (l + 1 < layers)
-                for (float& v : y) v = v > 0 ? v : slope * v;
+            if (l + 1 < layers) {
+                if (slope >= 0) {
+                    for (float& v : y) v = v > 0 ? v : slope * v;
+                } else {
+                    auto& deriv = inputs[layers+l];
+                    deriv.resize(outN);
+                    for (int i=0;i<outN;++i) {
+                        auto [value,gradient]=conditionerActivation(y[i],slope);
+                        y[i]=value; deriv[i]=gradient;
+                    }
+                }
+            }
             x = std::move(y);
         }
         std::copy(x.begin(), x.end(), out);
@@ -546,7 +583,7 @@ struct Mlp {
             // x is the previous layer's output: same sign as its input when
             // slope > 0; with slope 0, x == 0 exactly where it was clamped.
             for (int i = 0; i < in; i++)
-                prev[i] *= (x[i] > 0 ? 1.f : slope);
+                prev[i] *= slope >= 0 ? (x[i] > 0 ? 1.f : slope) : inputs[layers + li - 1][i];
             g = std::move(prev);
         }
     }
@@ -712,7 +749,7 @@ PNAM_PUBLIC PnamHyper* pnam_hyper_create(int count, const int* widths, int num_w
         g_error.clear();
         require(count > 0, "hyper: count must be positive");
         check_widths(widths, num_widths, true);
-        require(isFinite(slope) && slope >= 0, "hyper: slope must be finite and >= 0");
+        require(validConditionerActivation(slope), "hyper: invalid conditioner activation code");
         auto h = std::make_unique<PnamHyper>();
         h->count = count;
         if (num_widths > 0) h->mlp.widths.assign(widths, widths + num_widths);
@@ -809,7 +846,7 @@ PNAM_PUBLIC PnamFilm* pnam_film_create(int full_count, int lite_count, const int
                 "film: invalid counts");
         require(lite_count == 0 || lite_index, "film: lite index missing");
         check_widths(widths, num_widths, false);
-        require(isFinite(slope) && slope >= 0, "film: slope must be finite and >= 0");
+        require(validConditionerActivation(slope), "film: invalid conditioner activation code");
         require(num_gamma >= 0 && num_beta >= 0, "film: negative modulation count");
         require((num_gamma == 0 || (gamma_index && gamma_slot)) &&
                 (num_beta == 0 || (beta_index && beta_slot)), "film: modulation arrays missing");

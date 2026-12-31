@@ -240,8 +240,9 @@ typedef struct {
 } PnamHyperTarget;
 
 // widths: num_widths entries [controls, hidden..., mlp_outputs]; a static
-// branch is num_widths == 0 (base only). slope: hidden LeakyReLU slope
-// (0 = ReLU). anchor: mlp_outputs values (nullable when static).
+// branch is num_widths == 0 (base only). Nonnegative slope = legacy LeakyReLU
+// (0 = ReLU); -1..-8 = SiLU, Softplus, GELU(tanh), Tanh, Fasttanh, Mish, ELU, Sine.
+// anchor: mlp_outputs values (nullable when static).
 PNAM_PUBLIC PnamHyper* pnam_hyper_create(int count, const int* widths, int num_widths,
                                          float slope, const float* anchor,
                                          const PnamHyperTarget* targets, int num_targets);
@@ -266,7 +267,7 @@ PNAM_PUBLIC int pnam_hyper_backward_batch(PnamHyper* h, const float* grad_weight
 // vector. gamma_index/gamma_slot: weight w[i] *= 1 + coeff[slot];
 // beta_index/beta_slot: w[i] += coeff[slot]. A single-layer widths
 // ([controls, coeffs]) is linear FiLM; hidden layers make it neural.
-// slope is the hidden activation slope (0 = ReLU, as ParaNAM's FiLM).
+// Nonnegative slope = legacy LeakyReLU (0 = ReLU); -1..-8 = SiLU, Softplus, GELU(tanh), Tanh, Fasttanh, Mish, ELU, Sine.
 PNAM_PUBLIC PnamFilm* pnam_film_create(int full_count, int lite_count, const int* lite_index,
                                        const int* widths, int num_widths, float slope,
                                        const int* gamma_index, const int* gamma_slot, int num_gamma,
