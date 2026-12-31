@@ -4651,7 +4651,7 @@ struct PnamHostParametric {
             for(size_t i=0;;++i){
                 const char* name=graph.kernelTime(i,&us,&count);
                 if(!name)break;
-                if(count)batchTimes[label+" "+name]+=us/1000.;
+                if(count)batchTimes[std::string(label)+" "+name]+=us/1000.;
             }
             graph.clearKernelTimes();
         });
