@@ -242,6 +242,8 @@ typedef struct {
 // widths: num_widths entries [controls, hidden..., mlp_outputs]; a static
 // branch is num_widths == 0 (base only). Nonnegative slope = legacy LeakyReLU
 // (0 = ReLU); -1..-8 = SiLU, Softplus, GELU(tanh), Tanh, Fasttanh, Mish, ELU, Sine.
+// -9..-14 = learned PReLU, Swish, Softplus, adaptive Tanh, rational, spline.
+// Hidden activation coefficients immediately follow each hidden bias (1,1,1,2,3,5).
 // anchor: mlp_outputs values (nullable when static).
 PNAM_PUBLIC PnamHyper* pnam_hyper_create(int count, const int* widths, int num_widths,
                                          float slope, const float* anchor,
