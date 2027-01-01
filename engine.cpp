@@ -5491,18 +5491,12 @@ template<class Session, class Step> static int mixedBatch(Session* p, const size
     cpugrad::pnam::GradientAccumulator accumulator(p->sizes);
     struct Reset {Session* p; ~Reset(){p->gradientsOnly=false;}} reset{p};
     p->gradientsOnly=true;
-    // Distinct parameter rows can share one acoustic pass and the loss's
-    // spectral norm. Keep the old exact microbatch path for IR and old jobs.
-    bool whole=false;
-#ifndef PNAM_CPUGRAD_NO_GRAPH
-    whole=!p->mixedLevels.empty() && !p->irTail && captures[0]!=captures[count-1];
-    if(whole){
-        const int rc=mixedWhole(p,captures,positions,count,accumulator);
-        if(rc!=PNAM_OK)return rc;
-    }
-#endif
-    // The host packs consecutive windows of each capture together.
-    if(!whole)for(size_t start=0;start<count;){
+    // Keep the established capture-local loss and gradient accumulation.
+    // The per-window graph/global spectral objective is not equivalent to
+    // this recipe and has produced divergent FP16 training. Do not select
+    // it implicitly even if an older client supplies mixedLevels.
+    // All capture groups contribute to exactly one optimizer update.
+    for(size_t start=0;start<count;){
         size_t end=start+1;
         while(end<count && captures[end]==captures[start])++end;
         int rc=run(captures[start],positions+start,end-start);
