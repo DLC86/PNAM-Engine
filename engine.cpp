@@ -19,6 +19,7 @@
 //                          (conditioners, losses, MR-STFT, Adam) build.
 //                          Used for syntax/host testing; never shipped.
 #include "engine.h"
+#include "metadata_metrics.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -157,6 +158,92 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     caps |= 2 | 4 | 32 | 64 | 128;  // GPU MR-STFT and fixed-order packed/FP16 training
 #endif
     return caps;
+}
+
+// NAM-compatible metadata metrics (no Python, SciPy or data-loader dependency).
+PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
+                                      size_t stimulus_count, double* db) {
+    return guard([&]{
+        require(db, "missing metadata loudness output");
+        *db = pnam_metadata::loudness(response, count, stimulus_count);
+        return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain) {
+    return guard([&]{
+        require(gain, "missing metadata gain output");
+        *gain = pnam_metadata::gain(levels);
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC int pnam_a2_metadata(const float* weights, size_t weight_count,
+        int channels, float scale, int activation, int ir_taps,
+        const float* stimulus, size_t count, double* loudness, double* gain) {
+    return guard([&]() -> int {
+        require(weights && stimulus && loudness && gain && count >= pnam_metadata::bursts,
+                "invalid A2 metadata arguments");
+        require((activation == PNAM_ACT_LEAKY_RELU || activation == PNAM_ACT_FAST_TANH)
+                && (ir_taps == 0 || (ir_taps >= 2 && ir_taps <= 8192))
+                && isFinite(scale), "invalid A2 metadata topology");
+        require(channels == 3 || channels == 8 || channels == 16,
+                "invalid A2 metadata width");
+        const size_t tail = ir_taps ? size_t(ir_taps - 1) : 0;
+        const size_t expected = 179u * size_t(channels) * channels + 86u * channels + 1u;
+        require(weight_count == expected + tail, "invalid A2 metadata weight count");
+        const size_t context = PNAM_RECEPTIVE_FIELD + tail;
+        require(count <= std::numeric_limits<size_t>::max() - context,
+                "A2 metadata stimulus too long");
+        for (size_t i = 0; i < count; ++i)
+            require(isFinite(stimulus[i]), "nonfinite A2 metadata stimulus");
+        for (size_t i = 0; i < weight_count; ++i)
+            require(isFinite(weights[i]), "nonfinite A2 metadata weights");
+
+        // Bounded graph sizes. Each chunk has its original causal context;
+        // the FIR uses the same fixed first tap and native FFT as training.
+        constexpr size_t block = 4096;
+        using Kernel = std::unique_ptr<PnamA2Kernel, decltype(&a2_destroy)>;
+        using Fir = std::unique_ptr<PnamFirFft, decltype(&pnam_fir_fft_destroy)>;
+        struct Window {
+            Kernel graph{nullptr, a2_destroy};
+            Fir fir{nullptr, pnam_fir_fft_destroy};
+            std::vector<float> raw;
+        };
+        std::map<size_t, Window> windows;
+        std::vector<float> padded(count + context, 0.f), response(count);
+        std::array<double, pnam_metadata::sweep_points> levels{};
+        for (size_t i = 0; i < levels.size(); ++i) {
+            const float amplitude = float(double(i) / 10.);
+            for (size_t j = 0; j < count; ++j) padded[context + j] = amplitude * stimulus[j];
+            for (size_t pos = 0; pos < count;) {
+                const size_t n = std::min(block, count - pos);
+                auto& w = windows[n];
+                if (!w.graph) {
+                    w.graph.reset(pnam_a2_create_ex(channels, int(n + tail), scale, activation, 0, 1));
+                    if (!w.graph) return PNAM_ERR;
+                    require(a2_count(w.graph.get()) == expected, "A2 metadata topology count mismatch");
+                    if (tail) {
+                        w.fir.reset(pnam_fir_fft_create(n, size_t(ir_taps)));
+                        if (!w.fir) return PNAM_ERR;
+                        w.raw.resize(n + tail);
+                    }
+                }
+                const int status = a2_forward(w.graph.get(), weights, padded.data() + pos,
+                                              tail ? w.raw.data() : response.data() + pos);
+                if (status != PNAM_OK) return status;
+                if (tail) {
+                    const int fir_status = pnam_fir_fft_forward(w.fir.get(), w.raw.data(),
+                                                                weights + expected, response.data() + pos);
+                    if (fir_status != PNAM_OK) return fir_status;
+                }
+                pos += n;
+            }
+            levels[i] = pnam_metadata::loudness(response.data(), response.size(), count);
+        }
+        *loudness = levels.back();
+        *gain = pnam_metadata::gain(levels.data());
+        return PNAM_OK;
+    });
 }
 
 PNAM_PUBLIC double pnam_grad_norm_sq(const float* g, size_t n, size_t* nonfinite_count) { return cpugrad::pnam::grad_norm_sq(g,n,nonfinite_count); }

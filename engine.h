@@ -78,6 +78,20 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void);
 // refuse a CPU-only DSO for a GPU job; equivalent to capabilities bit 2.
 PNAM_PUBLIC int pnam_cpugrad_has_gpu(void);
 
+// Export metadata, same 48 kHz seven-burst K-weighted convention as NAM.
+// response is float32 mono; align its end with stimulus_count; silence -> -inf.
+// gain takes 11 dB levels measured at input gains 0, 0.1, ..., 1.0.
+// Return status, not a loudness sentinel, on invalid/nonfinite data.
+PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
+                                      size_t stimulus_count, double* db);
+PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);
+// Complete static A2 or already conditioned A2 metadata. weights exclude
+// head_scale, include optional fixed-first-tap FIR tail. No resampling:
+// same stimulus samples and zero padding as the NAM exporter.
+PNAM_PUBLIC int pnam_a2_metadata(const float* weights, size_t weight_count,
+        int channels, float scale, int activation, int ir_taps,
+        const float* stimulus, size_t count, double* loudness, double* gain);
+
 // ---------------------------------------------------------------------------
 // Legacy CPU ABI: same symbols and semantics as native/fast_cpu/engine.cpp
 // (plus adam.cpp), but the A2 runs on the cpugrad pnam graph. Existing
