@@ -3,7 +3,7 @@ project(paranam_cpugrad LANGUAGES C CXX)
 
 # Standalone PNAM-Engine can fetch the exact MIT compute backend. An embedding
 # build (ParaNAM Trainer) may supply its already checked-out pinned tree.
-set(PNAM_COMPUTE_PIN "bfc9b22b827db8ad95ee4336bfe92e0369c225c5")
+set(PNAM_COMPUTE_PIN "cb2a06fc8dcb7ee63357d7c85c3c2d91303007d7")
 set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of the ParaNAM cpugrad fork at the pinned revision")
 if(NOT CPUGRAD_DIR)
   include(FetchContent)
@@ -58,26 +58,10 @@ add_subdirectory("${CPUGRAD_DIR}" cpugrad-pnam)
 find_package(Threads REQUIRED)
 add_library(paranam_cpugrad SHARED engine.cpp)
 target_compile_features(paranam_cpugrad PRIVATE cxx_std_20)
-# cpugrad includes C++20 <format>; Ubuntu 22.04 toolchains (GCC 11/12,
-# Clang 14) do not ship it. Probe the real header and fall back to the
-# minimal compat shim only when it is missing.
+# Engine graph/loss headers do not require std::format. Avoid injecting a
+# compatibility overload into namespace std (Apple libc++ can expose its own
+# overloads indirectly even when the deployment target cannot use them).
 include(CheckCXXSourceCompiles)
-if(MSVC)
-  # clang-cl uses the MSVC driver syntax as well. A GNU-style -std=c++20
-  # probe can fail even with a working MSVC STL, selecting the format shim
-  # that shadows the real header required by <chrono>.
-  set(CMAKE_REQUIRED_FLAGS "/std:c++20")
-else()
-  set(CMAKE_REQUIRED_FLAGS "-std=c++20")
-endif()
-check_cxx_source_compiles("#include <format>
-int main(){return (int)std::format(\"{}\",1).size()-1;}" PARANAM_HAS_NATIVE_STD_FORMAT)
-unset(CMAKE_REQUIRED_FLAGS)
-if(NOT PARANAM_HAS_NATIVE_STD_FORMAT)
-  message(STATUS "std::format unavailable: using native/cpugrad/compat shim")
-  target_include_directories(paranam_cpugrad BEFORE PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/compat")
-endif()
 # engine.cpp includes cpugrad/gpugrad headers by bare name (GraphCpu.h,
 # GpuGraph.h, LossSpec.h, ...) and NeuralAudio/Eigen headers below them.
 # The upstream INTERFACE targets already export those include directories
