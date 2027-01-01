@@ -86,6 +86,17 @@ PNAM_PUBLIC int pnam_a2_initialize_packed_v1(uint64_t seed, int ir_taps,
     float* lite, size_t lite_count, float* full, size_t full_count,
     size_t* inactive_lite, size_t* inactive_full);
 
+// Canonical A2 parameter names, shapes and export offsets (JSON array).
+PNAM_PUBLIC const char* pnam_a2_hyper_layout_v1(int channels);
+// Generate an independent canonical HyperA2 branch. First branch uses skip=0;
+// next branch uses returned next_draw. Target triples: out, rest, rank (0 full).
+// Buffer contains base (no head_scale), trainable conditioner, fixed anchor.
+PNAM_PUBLIC int pnam_a2_initialize_hyper_v1(uint64_t seed, uint64_t skip, int channels,
+    int input_dim, const int* hidden, size_t hidden_count,
+    const float* coefficients, size_t coefficient_count,
+    const int* targets, size_t target_count,
+    float* result, size_t result_count, uint64_t* next_draw);
+
 // Canonical A2 WaveNet export config JSON (NAM schema 0.7.0).
 // Returned string has library lifetime; NULL on invalid arguments.
 PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation);

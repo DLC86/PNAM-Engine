@@ -21,6 +21,7 @@
 #include "engine.h"
 #include "metadata_metrics.h"
 #include "static_initialization.h"
+#include "hyper_initialization.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -171,6 +172,29 @@ PNAM_PUBLIC int pnam_a2_initialize_packed_v1(uint64_t seed, int ir_taps,
         require(lite_count == pnam::initialization::count(3)+tail &&
                 full_count == pnam::initialization::count(8)+tail, "Invalid A2 initialization size");
         pnam::initialization::packed_a2(seed, lite, full, ir_taps, inactive_lite, inactive_full);
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC const char* pnam_a2_hyper_layout_v1(int channels) {
+    const char* result=nullptr;
+    guard([&] {
+        require(channels==3 || channels==8, "Invalid HyperA2 channels");
+        static const std::array<std::string,2> layouts{
+            pnam::initialization::hyper_layout(3),pnam::initialization::hyper_layout(8)};
+        result=layouts[channels==8].c_str();
+        return PNAM_OK;
+    });
+    return result;
+}
+PNAM_PUBLIC int pnam_a2_initialize_hyper_v1(uint64_t seed, uint64_t skip, int channels,
+    int input_dim, const int* hidden, size_t hidden_count,
+    const float* coefficients, size_t coefficient_count, const int* targets,
+    size_t target_count,float* result,size_t result_count,uint64_t* next_draw) {
+    return guard([&] {
+        require(next_draw, "Null HyperA2 RNG cursor");
+        *next_draw=pnam::initialization::hyper_a2(seed,skip,channels,input_dim,
+            hidden,hidden_count,coefficients,coefficient_count,targets,target_count,result,result_count);
         return PNAM_OK;
     });
 }
