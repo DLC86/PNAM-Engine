@@ -103,6 +103,11 @@ PNAM_PUBLIC int pnam_a2_initialize_hyper_v2(uint64_t seed, uint64_t skip, int ch
     const int* targets, size_t target_count,
     float* result, size_t result_count, uint64_t* next_draw);
 
+// FiLMA2 shared Full base (no head_scale), trainable conditioner and zero anchor.
+// The Lite branch is a prefix of each Full tensor, never independent weights.
+PNAM_PUBLIC int pnam_a2_initialize_film_v1(uint64_t seed,int input_dim,int neural,
+    const float* coefficients,size_t coefficient_count,float* result,size_t result_count);
+
 // Canonical A2 WaveNet export config JSON (NAM schema 0.7.0).
 // Returned string has library lifetime; NULL on invalid arguments.
 PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation);

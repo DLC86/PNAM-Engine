@@ -131,4 +131,35 @@ inline uint64_t hyper_a2(uint64_t seed,uint64_t skip,int c,int input,
     }
     return skip+draws;
 }
+
+// FiLMA2 shares Full's base with Lite and uses one zero-initialized readout.
+// Match the old constructor's RNG consumption: Full core, throwaway Lite core,
+// readout (constructed then zeroed), followed by the neural hidden layer.
+inline void film_a2(uint64_t seed,int input,bool neural,const float* coeff,
+    size_t coeff_count,float* result,size_t result_count) {
+    if(input<=0 || !result || coeff_count>5 || (coeff_count && (!neural || !coeff)))
+        throw std::invalid_argument("Invalid FiLMA2 initialization arguments");
+    const size_t width=2*kernels.size()*8;
+    const int fan=neural?16:input;
+    const size_t hidden=neural?checked_add(checked_mul(16,size_t(input)+1),coeff_count):0;
+    const size_t readout=checked_mul(width,size_t(fan)+1);
+    const size_t total=checked_add(checked_add(count(8),hidden),checked_add(readout,width));
+    if(total!=result_count) throw std::invalid_argument("Invalid FiLMA2 initialization buffer length");
+    for(size_t i=0;i<coeff_count;++i)
+        if(!std::isfinite(coeff[i])) throw std::invalid_argument("Nonfinite conditioner coefficient");
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    size_t at=0;
+    for(const auto& t:a2_tensors(8)) {
+        const int fan_in=t.in?t.in*t.kernel:t.kernel;
+        const size_t n=size_t(t.out)*(t.in?fan_in:1);
+        for(size_t j=0;j<n;++j) result[at++]=uniform(rng,fan_in);
+    }
+    rng.discard(count(3));
+    rng.discard(readout);
+    if(neural) {
+        for(size_t j=0;j<16*(size_t(input)+1);++j) result[at++]=uniform(rng,input);
+        for(size_t j=0;j<coeff_count;++j) result[at++]=coeff[j];
+    }
+    std::fill(result+at,result+total,0.f);
+}
 } // namespace pnam::initialization

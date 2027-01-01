@@ -213,6 +213,16 @@ PNAM_PUBLIC int pnam_a2_initialize_hyper_v2(uint64_t seed, uint64_t skip, int ch
     });
 }
 
+PNAM_PUBLIC int pnam_a2_initialize_film_v1(uint64_t seed,int input_dim,int neural,
+    const float* coefficients,size_t coefficient_count,float* result,size_t result_count) {
+    return guard([&] {
+        require(neural==0 || neural==1, "Invalid FiLMA2 conditioning");
+        pnam::initialization::film_a2(seed,input_dim,neural!=0,
+            coefficients,coefficient_count,result,result_count);
+        return PNAM_OK;
+    });
+}
+
 PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation) {
     const char* result = nullptr;
     guard([&] {

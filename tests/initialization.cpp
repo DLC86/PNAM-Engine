@@ -74,5 +74,19 @@ int main() {
                      static_cast<unsigned long long>(hash));
         return 16;
     }
+    // FiLMA2 Full base, shared hidden layer, zero readout and reserved anchor.
+    constexpr size_t width=368;
+    std::vector<float> film(12145+16*4+2+width*18), same(film.size()),
+        linear(12145+width*5);
+    if(pnam_a2_initialize_film_v1(938,3,1,coeff,2,film.data(),film.size()) ||
+       pnam_a2_initialize_film_v1(938,3,1,coeff,2,same.data(),same.size()) ||
+       pnam_a2_initialize_film_v1(938,3,0,nullptr,0,linear.data(),linear.size()) ||
+       film!=same || !std::equal(linear.begin(),linear.begin()+12145,film.begin()) ||
+       film[12145+64]!=coeff[0] || film[12145+65]!=coeff[1]) return 17;
+    if(!std::all_of(film.begin()+12145+66,film.end(),[](float v){return v==0.f;}) ||
+       !std::all_of(linear.begin()+12145,linear.end(),[](float v){return v==0.f;})) return 18;
+    if(pnam_a2_initialize_film_v1(938,3,2,coeff,2,film.data(),film.size())!=PNAM_ERR_INVALID ||
+       pnam_a2_initialize_film_v1(938,3,0,coeff,2,linear.data(),linear.size())!=PNAM_ERR_INVALID ||
+       pnam_a2_initialize_film_v1(938,3,1,coeff,2,film.data(),film.size()-1)!=PNAM_ERR_INVALID) return 19;
     return 0;
 }
