@@ -78,6 +78,18 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void);
 // refuse a CPU-only DSO for a GPU job; equivalent to capabilities bit 2.
 PNAM_PUBLIC int pnam_cpugrad_has_gpu(void);
 
+// Initialize canonical packed Lite/Full A2 in .nam trainable weight order
+// (excluding head_scale), with optional zero FIR tail. Seed is frozen by the
+// caller. Each inactive array has three offsets: start of final residual
+// weight, start of its bias, and one-past-end of its bias.
+PNAM_PUBLIC int pnam_a2_initialize_packed_v1(uint64_t seed, int ir_taps,
+    float* lite, size_t lite_count, float* full, size_t full_count,
+    size_t* inactive_lite, size_t* inactive_full);
+
+// Canonical A2 WaveNet export config JSON (NAM schema 0.7.0).
+// Returned string has library lifetime; NULL on invalid arguments.
+PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation);
+
 // Export metadata, same 48 kHz seven-burst K-weighted convention as NAM.
 // response is float32 mono; align its end with stimulus_count; silence -> -inf.
 // gain takes 11 dB levels measured at input gains 0, 0.1, ..., 1.0.

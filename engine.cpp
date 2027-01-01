@@ -20,6 +20,7 @@
 //                          Used for syntax/host testing; never shipped.
 #include "engine.h"
 #include "metadata_metrics.h"
+#include "static_initialization.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -158,6 +159,35 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     caps |= 2 | 4 | 32 | 64 | 128;  // GPU MR-STFT and fixed-order packed/FP16 training
 #endif
     return caps;
+}
+
+PNAM_PUBLIC int pnam_a2_initialize_packed_v1(uint64_t seed, int ir_taps,
+    float* lite, size_t lite_count, float* full, size_t full_count,
+    size_t* inactive_lite, size_t* inactive_full) {
+    return guard([&] {
+        require(lite && full && inactive_lite && inactive_full, "Null A2 initialization destination");
+        require(ir_taps == 0 || (ir_taps >= 2 && ir_taps <= 8192), "Invalid FIR taps");
+        const size_t tail = ir_taps ? size_t(ir_taps-1) : 0;
+        require(lite_count == pnam::initialization::count(3)+tail &&
+                full_count == pnam::initialization::count(8)+tail, "Invalid A2 initialization size");
+        pnam::initialization::packed_a2(seed, lite, full, ir_taps, inactive_lite, inactive_full);
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation) {
+    const char* result = nullptr;
+    guard([&] {
+        require(channels == 3 || channels == 8, "Invalid A2 initialization channels");
+        require(activation == PNAM_ACT_LEAKY_RELU || activation == PNAM_ACT_FAST_TANH,
+                "Invalid A2 initialization activation");
+        static const std::array<std::string,4> configs{
+            pnam::initialization::export_config(3,false), pnam::initialization::export_config(3,true),
+            pnam::initialization::export_config(8,false), pnam::initialization::export_config(8,true)};
+        result = configs[(channels == 8 ? 2 : 0) + activation].c_str();
+        return PNAM_OK;
+    });
+    return result;
 }
 
 // NAM-compatible metadata metrics (no Python, SciPy or data-loader dependency).
