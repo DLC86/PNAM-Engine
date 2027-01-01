@@ -24,6 +24,28 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
+### Headless CLI (0.12.0 migration groundwork)
+
+Enable the optional CLI with `-DPNAM_ENGINE_BUILD_CLI=ON`. The current tool
+exposes native engine capabilities and a real CPU A2 forward/backward check,
+without Python, JUCE, or audio devices:
+
+```sh
+cmake -S . -B build -DCPUGRAD_GPU=OFF -DPNAM_ENGINE_BUILD_CLI=ON -DPNAM_ENGINE_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+# Single-config example; multi-config generators put executables under Release/
+./build/pnam info
+./build/pnam probe-cpu
+```
+
+`info` is JSON with schema version 1 and reports compiled-in capabilities,
+not the presence of a physical GPU. `probe-cpu` exercises both A2 widths with
+zero weights and a finite backward gradient. Exit codes: 0 success, 1 engine
+or runtime error, 2 invalid command. Training/resume/export commands are
+not implemented yet. The default CMake configuration still builds only the
+existing native ABI library; the CLI adds no dependency to it.
+
 Set `CPUGRAD_GPU=ON` and install the Vulkan SDK for GPU builds. In ParaNAM Trainer, build with `python packaging/build_cpugrad.py` from the Trainer repository root.
 The script fetches the exact pinned source (with recursive submodules) into
 `build/cpugrad-pnam`, configures this directory with `-DCPUGRAD_DIR` pointing

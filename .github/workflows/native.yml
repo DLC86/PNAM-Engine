@@ -15,7 +15,7 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev glslc
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCPUGRAD_GPU=${{ matrix.gpu }} -DPNAM_ENGINE_BUILD_TESTS=ON -DPARANAM_CPUGRAD_CPU_ISA_VARIANTS=OFF
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCPUGRAD_GPU=${{ matrix.gpu }} -DPNAM_ENGINE_BUILD_TESTS=ON -DPNAM_ENGINE_BUILD_CLI=ON -DPARANAM_CPUGRAD_CPU_ISA_VARIANTS=OFF
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test
