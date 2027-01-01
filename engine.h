@@ -96,6 +96,12 @@ PNAM_PUBLIC int pnam_a2_initialize_hyper_v1(uint64_t seed, uint64_t skip, int ch
     const float* coefficients, size_t coefficient_count,
     const int* targets, size_t target_count,
     float* result, size_t result_count, uint64_t* next_draw);
+// v2 uses the pinned PyTorch 2.10 CPU AVX2-compatible anchor stream.
+PNAM_PUBLIC int pnam_a2_initialize_hyper_v2(uint64_t seed, uint64_t skip, int channels,
+    int input_dim, const int* hidden, size_t hidden_count,
+    const float* coefficients, size_t coefficient_count,
+    const int* targets, size_t target_count,
+    float* result, size_t result_count, uint64_t* next_draw);
 
 // Canonical A2 WaveNet export config JSON (NAM schema 0.7.0).
 // Returned string has library lifetime; NULL on invalid arguments.

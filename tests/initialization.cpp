@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "engine.h"
 #include <array>
+#include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -47,5 +49,30 @@ int main() {
     if(anchor[9]!=0.f || anchor[10]!=0.f || anchor[11]==0.f || anchor[12]==0.f) return 13;
     if(pnam_a2_initialize_hyper_v1(938,0,3,3,hidden,1,coeff,2,targets,2,h.data(),h.size()-1,&next)!=PNAM_ERR_INVALID ||
        !pnam_a2_hyper_layout_v1(3) || pnam_a2_hyper_layout_v1(16)) return 14;
+    // Golden from PyTorch v2.10.0 avx_mathfun.h compiled with GCC
+    // AVX2/FMA, using its CPU normal call/caching protocol. Mix scalar,
+    // strided, contiguous, remainder and full targets.
+    const int mixed[]={3,1,0,3,18,2,8,120,4,3,45,1,8,16,3,1,128,0,3,17,2};
+    constexpr size_t anchor_count=845;
+    std::vector<float> v1(1870+anchor_count*4),v2(v1.size()),v2_again(v1.size());
+    uint64_t d1=0,d2=0,d3=0;
+    if(pnam_a2_initialize_hyper_v1(938,0,3,2,nullptr,0,nullptr,0,mixed,7,v1.data(),v1.size(),&d1) ||
+       pnam_a2_initialize_hyper_v2(938,0,3,2,nullptr,0,nullptr,0,mixed,7,v2.data(),v2.size(),&d2) ||
+       pnam_a2_initialize_hyper_v2(939,0,3,2,nullptr,0,nullptr,0,mixed,7,v2_again.data(),v2_again.size(),&d3) ||
+       d1!=d2 || d2!=d3 || !std::equal(v1.begin(),v1.end()-anchor_count,v2.begin()) ||
+       !std::equal(v2.end()-anchor_count,v2.end(),v2_again.end()-anchor_count) ||
+       std::equal(v1.end()-anchor_count,v1.end(),v2.end()-anchor_count)) return 15;
+    uint64_t hash=14695981039346656037ull;
+    for(auto i=v2.end()-anchor_count;i!=v2.end();++i) {
+        uint32_t bits;
+        std::memcpy(&bits,&*i,sizeof(bits));
+        hash^=bits;
+        hash*=1099511628211ull;
+    }
+    if(hash!=0x39e1ae8dcb9bbc7full) {
+        std::fprintf(stderr,"Unexpected Torch CPU anchor hash: %016llx\n",
+                     static_cast<unsigned long long>(hash));
+        return 16;
+    }
     return 0;
 }

@@ -199,6 +199,18 @@ PNAM_PUBLIC int pnam_a2_initialize_hyper_v1(uint64_t seed, uint64_t skip, int ch
     });
 }
 
+PNAM_PUBLIC int pnam_a2_initialize_hyper_v2(uint64_t seed, uint64_t skip, int channels,
+    int input_dim, const int* hidden, size_t hidden_count,
+    const float* coefficients, size_t coefficient_count, const int* targets,
+    size_t target_count,float* result,size_t result_count,uint64_t* next_draw) {
+    return guard([&] {
+        require(next_draw, "Null HyperA2 RNG cursor");
+        *next_draw=pnam::initialization::hyper_a2(seed,skip,channels,input_dim,
+            hidden,hidden_count,coefficients,coefficient_count,targets,target_count,result,result_count,true);
+        return PNAM_OK;
+    });
+}
+
 PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation) {
     const char* result = nullptr;
     guard([&] {

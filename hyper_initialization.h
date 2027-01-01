@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "static_initialization.h"
+#include "torch_cpu_normal.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -68,7 +69,7 @@ inline double normal(std::mt19937& rng) {
 // immutable anchor. Head scale is handled separately by the file adapter.
 inline uint64_t hyper_a2(uint64_t seed,uint64_t skip,int c,int input,
     const int* hidden,size_t layers,const float* coeff,size_t coeff_count,
-    const int* targets,size_t target_count,float* result,size_t result_count) {
+    const int* targets,size_t target_count,float* result,size_t result_count,bool torch_anchors=false) {
     if((c!=3 && c!=8)||input<=0||!result||!targets||!target_count||
         (layers&&!hidden)||(coeff_count&&!coeff)||coeff_count>5||target_count>118)
         throw std::invalid_argument("Invalid HyperA2 initialization arguments");
@@ -111,13 +112,19 @@ inline uint64_t hyper_a2(uint64_t seed,uint64_t skip,int c,int input,
     std::fill(result+at,result+total,0.f);
     auto* anchor=result+total-out;
     std::mt19937 local(0);
+    TorchCpuNormal torch_local;
     size_t offset=0;
     for(size_t i=0;i<target_count;++i) {
         const int a=targets[3*i],b=targets[3*i+1],r=targets[3*i+2];
         if(r) {
             for(int j=0;j<r;++j) {
-                if(j%2==0) for(int k=0;k<a;++k) anchor[offset+size_t(k)*r+j]=float(.01*normal(local));
-                else for(int k=0;k<b;++k) anchor[offset+size_t(a)*r+size_t(j)*b+k]=float(.01*normal(local));
+                if(torch_anchors) {
+                    if(j%2==0) torch_local.fill(anchor+offset+j,size_t(a),size_t(r));
+                    else torch_local.fill(anchor+offset+size_t(a)*r+size_t(j)*b,size_t(b),1);
+                } else {
+                    if(j%2==0) for(int k=0;k<a;++k) anchor[offset+size_t(k)*r+j]=float(.01*normal(local));
+                    else for(int k=0;k<b;++k) anchor[offset+size_t(a)*r+size_t(j)*b+k]=float(.01*normal(local));
+                }
             }
             offset+=size_t(r)*(size_t(a)+b);
         } else offset+=size_t(a)*b;
