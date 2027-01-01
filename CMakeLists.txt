@@ -3,7 +3,7 @@ project(paranam_cpugrad LANGUAGES C CXX)
 
 # Standalone PNAM-Engine can fetch the exact MIT compute backend. An embedding
 # build (ParaNAM Trainer) may supply its already checked-out pinned tree.
-set(PNAM_COMPUTE_PIN "37a5530e288c67c92190b7fd9fdf333f4757994c")
+set(PNAM_COMPUTE_PIN "ae502e6121d5dae6b184d8b00280482553b6537d")
 set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of the ParaNAM cpugrad fork at the pinned revision")
 if(NOT CPUGRAD_DIR)
   include(FetchContent)
