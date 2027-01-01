@@ -22,6 +22,7 @@
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
+#include "PnamGradientAccumulator.h"
 #include "PnamAdam.h"
 #include "PnamBatchMrStft.h"
 #include "FftTrainableFir.h"
@@ -3763,6 +3764,7 @@ PNAM_PUBLIC int pnam_fir_fft_backward(PnamFirFft* p,const float* grad,float* dx,
 using PnamTrainingGroup = cpugrad::pnam::TrainingParameterGroup;
 
 struct PnamHostParametric {
+    bool gradientsOnly=false;
     bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GPU
     PnamGpuEngine* engine = nullptr;
@@ -4452,7 +4454,7 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
         }
         const auto startedOptimizer = GpuStepTiming::Clock::now();
         p->finishAdam();
-        if(exceptional && p->residentOptimizer)p->leaveResident();
+        if((exceptional || p->gradientsOnly) && p->residentOptimizer)p->leaveResident();
         if(p->residentOptimizer){
             const int slots[2]={p->film?1:0,1};
             const int n=p->film?1:2;
@@ -4653,6 +4655,7 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                 if (p->hyper[side]) p->hyper[side]->backwardRow(p->groups[side].data(),
                    p->hyperRows[side], p->gradients[side].data(), p->groups[side].gradient.data());
         const auto backward = GpuStepTiming::Clock::now();
+        if(p->gradientsOnly)return PNAM_OK;
         for (size_t j = 0; j < p->rates.size(); ++j) p->rates[j] = p->baseRate[j] ? audioRate : hyperRate;
         // Same global clip and coupled Adam as Bolt. Unlike the standalone ABI,
         // keep a max-sized gradient scratch allocation for the session, so
@@ -4829,6 +4832,7 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
 
 
 struct PnamHostCpu {
+    bool gradientsOnly=false;
     bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     int frames=0,batch=0,workers=0,activation=0,mode=0,irTail=0;
@@ -5149,6 +5153,7 @@ PNAM_PUBLIC int pnam_host_cpu_step(PnamHostCpu* p,size_t capture,const uint32_t*
                 p->gradients[side].data(),p->groups[side].gradient.data());
             else std::copy(p->gradients[side].begin(),p->gradients[side].end(),p->groups[side].gradient.begin());
         const auto backward=now();
+        if(p->gradientsOnly)return PNAM_OK;
         for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRate[i]?audioRate:hyperRate;
         rc=pnam_adam_grouped(p->params.data(),p->gradPtrs.data(),p->moments.data(),p->variances.data(),
             p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,use_clip,p->wide,adamw,p->check);
@@ -5187,7 +5192,48 @@ template<class Session> static void restrictOptimizer(Session* p,const size_t* i
         previous=i;end=offset+len;
     }
 }
+template<class Session, class Step> static int mixedBatch(Session* p, const size_t* captures,
+        const uint32_t* positions, size_t count, size_t step, double audioRate,
+        double hyperRate, double decay, double clip, int useClip, int adamw, Step run) {
+    require(p && captures && positions && count && count<=size_t(p->batch) && step,
+            "invalid mixed native batch");
+    cpugrad::pnam::GradientAccumulator accumulator(p->sizes);
+    struct Reset {Session* p; ~Reset(){p->gradientsOnly=false;}} reset{p};
+    p->gradientsOnly=true;
+    // The host packs consecutive windows of each capture together.
+    for(size_t start=0;start<count;){
+        size_t end=start+1;
+        while(end<count && captures[end]==captures[start])++end;
+        int rc=run(captures[start],positions+start,end-start);
+        if(rc!=PNAM_OK)return rc;
+        accumulator.add(p->gradPtrs,float(end-start)/float(count));
+        start=end;
+    }
+    const auto gradients=accumulator.pointers();
+    for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRate[i]?audioRate:hyperRate;
+    return pnam_adam_grouped(p->params.data(),gradients.data(),p->moments.data(),p->variances.data(),
+        p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,useClip,p->wide,adamw,1);
+}
 extern "C" {
+PNAM_PUBLIC int pnam_host_mixed_step(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* captures,
+        const uint32_t* positions,size_t count,size_t step,double audioRate,double hyperRate,
+        double decay,double clip,int useClip,int adamw){
+    return guard([&]()->int{
+        require(bool(gpu)!=bool(cpu),"invalid mixed training session");
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+        if(gpu){
+            require(!gpu->residentOptimizer && !gpu->deviceAdam,"mixed batch requires host optimizer");
+            return mixedBatch(gpu,captures,positions,count,step,audioRate,hyperRate,decay,clip,useClip,adamw,
+                [&](size_t c,const uint32_t* pos,size_t n){return pnam_host_parametric_step(gpu,c,pos,n,step,audioRate,hyperRate,decay,clip,adamw);});
+        }
+#endif
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+        if(cpu)return mixedBatch(cpu,captures,positions,count,step,audioRate,hyperRate,decay,clip,useClip,adamw,
+            [&](size_t c,const uint32_t* pos,size_t n){return pnam_host_cpu_step(cpu,c,pos,n,step,audioRate,hyperRate,decay,clip,useClip,adamw);});
+#endif
+        return fail("mixed native training unavailable");
+    });
+}
 PNAM_PUBLIC int pnam_host_training_views(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* indices,
         const size_t* offsets,const size_t* lengths,size_t count){
     return guard([&]{

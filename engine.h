@@ -608,6 +608,10 @@ typedef int (*PnamTrainingPoll)(size_t, void*);
 typedef int (*PnamTrainingFallback)(size_t, size_t*, void*);
 typedef int (*PnamTrainingNativeProgress)(size_t, size_t, size_t, double, void*);
 // Optional native optimizer masks, legacy scheduler policy and profiling.
+// Consecutive groups of windows may reference different captures. One Adam update.
+PNAM_PUBLIC int pnam_host_mixed_step(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* captures,
+        const uint32_t* positions,size_t count,size_t step,double audioRate,double hyperRate,
+        double decay,double clip,int use_clip,int adamw);
 PNAM_PUBLIC int pnam_host_training_views(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* indices,
     const size_t* offsets,const size_t* lengths,size_t count);
 PNAM_PUBLIC int pnam_host_training_options(PnamHostParametric* gpu,PnamHostCpu* cpu,
