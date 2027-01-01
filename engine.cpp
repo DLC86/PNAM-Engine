@@ -23,6 +23,7 @@
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
 #include "PnamGradientAccumulator.h"
+#include "PnamTrainingPolicy.h"
 #include "PnamAdam.h"
 #include "PnamBatchMrStft.h"
 #include "FftTrainableFir.h"
@@ -1457,6 +1458,8 @@ struct GpuSideBase {
     virtual const char* kernelTime(size_t index, double* us, size_t* count) const = 0;
     virtual void clearKernelTimes() = 0;
     virtual void forward(const float* weights, const float* inputs, float* outputs) = 0;
+    virtual void backwardSaved(const float* error, float* gradient) = 0;
+    virtual void mixedSpectral(const float* inputs,const float* prediction,const float* target,float* gradient) = 0;
     virtual void predict(const float* weights, const float* inputs, const uint32_t* starts, float* outputs) = 0;
     virtual void backward(const float* weights, const float* inputs, const float* error,
                           float* gradient) = 0;
@@ -1492,6 +1495,7 @@ struct GpuSide : GpuSideBase {
     using Model = cpugrad::pnam::A2Model<C, gpugrad::GpuBackend>;
     PnamGpuOptions options;
     int batch, frames, irTail;
+    bool perWindow;
     size_t rawFrames, inLen, weightCount;
     Model model;
     std::shared_ptr<gpugrad::GpuTrainingContext> contextOwner;
@@ -1561,13 +1565,14 @@ struct GpuSide : GpuSideBase {
 
     GpuSide(gpugrad::GpuDevice& device, const PnamGpuOptions& options_, int batch_,
             float headScale, int activation, int irTaps,
-            std::shared_ptr<gpugrad::GpuTrainingContext> shared = {}, unsigned slot = 0)
+            std::shared_ptr<gpugrad::GpuTrainingContext> shared = {}, unsigned slot = 0, bool windowWeights = false)
         : options(options_), batch(batch_), frames(options_.frames),
-          irTail(irTaps ? irTaps - 1 : 0), rawFrames(size_t(frames) + irTail),
+          irTail(irTaps ? irTaps - 1 : 0), perWindow(windowWeights), rawFrames(size_t(frames) + irTail),
           inLen(rawFrames + PNAM_RECEPTIVE_FIELD), weightCount(probeCount()),
           model(activationType(activation)),
           contextOwner(shared ? std::move(shared) : std::make_shared<gpugrad::GpuTrainingContext>(
-                  device, batch_, 2 * weightCount + 4096, arenaFloats(batch_, frames, irTail, weightCount))),
+                  device, batch_, (2 * weightCount + 4096)*(windowWeights?batch_:1),
+                  arenaFloats(batch_, frames, irTail, weightCount) + (windowWeights?21*weightCount*size_t(batch_-1):0),windowWeights)),
           context(*contextOwner), recordingSlot(slot) {
         model.SetHeadScale(headScale);
         const char* levelSetting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
@@ -1578,6 +1583,7 @@ struct GpuSide : GpuSideBase {
         context.SetHalfMemory(options.half != 0);
         if (const char* fullBarriers = std::getenv("CPUGRAD_GPU_FULL_BARRIERS"))
             context.SetFullBarriers(std::strcmp(fullBarriers, "1") == 0);
+        if(perWindow){require(!irTail,"per-window GPU graph requires host FIR");context.SetWindowParameters();}
         firstBlock = context.GetGradientBlocks().size();
         model.SetTrainingContext(&context);
         endBlock = context.GetGradientBlocks().size();
@@ -1688,18 +1694,22 @@ struct GpuSide : GpuSideBase {
         require(weightMap.size() == weightCount, "GPU gradient blocks do not match the weights");
     }
     void setWeights(const float* weights) {
-        size_t next = 0;
-        for (const auto& block : blocks())
-            for (size_t i = 0; i < block.weights.count; i++)
-                block.weights.host[i] = weights[weightMap[next++]];
+        for(int w=0;w<(perWindow?batch:1);++w){
+            size_t next = 0;
+            for (const auto& block : blocks())
+                for (size_t i = 0; i < block.weights.count; i++)
+                    block.weights.host[w*block.weights.windowStride+i] = weights[size_t(w)*weightCount+weightMap[next++]];
+        }
         context.ParametersChanged();
         if (irTail) std::copy_n(weights + weightCount, irTail, pendingTail.begin());
     }
     void readGradient(float* gradient) {
-        size_t next = 0;
-        for (const auto& block : blocks())
-            for (size_t i = 0; i < block.dWeights.count; i++)
-                gradient[weightMap[next++]] = block.dWeights.host[i];
+        for(int w=0;w<(perWindow?batch:1);++w){
+            size_t next = 0;
+            for (const auto& block : blocks())
+                for (size_t i = 0; i < block.dWeights.count; i++)
+                    gradient[size_t(w)*weightCount+weightMap[next++]] = block.dWeights.host[w*block.dWeights.windowStride+i];
+        }
         if (deviceFir)
             context.GetHostWords(firGradient, gradient + weightCount, irTail);
         else if (irTail)
@@ -2156,6 +2166,24 @@ struct GpuSide : GpuSideBase {
                                  outputs + size_t(w) * frames, frames);
     }
 
+    void mixedSpectral(const float* inputs,const float* prediction,const float* target,float* gradient) override {
+        require(perWindow && !irTail,"mixed spectral requires independent weights");
+        uploadData(inputs,target);
+        context.Upload(scratch,prediction);
+        context.Begin();
+        dOutput.SetZero();
+        float co[PNAM_COEFFS]{};co[3]=co[6]=1.f;
+        setMrStftTerm(co);
+        if(!spectralReady){mrStft->EnableConvergence();spectralReady=true;}
+        mrStft->Record(lossOffsets(),0,scratch,dOutput,lossShift(),batch,1.0/batch,useFullSpectra());
+        context.Submit();
+        context.Download(dOutput,gradient);
+    }
+    void backwardSaved(const float* error,float* gradient) override {
+        context.Upload(dOutput, error);
+        backwardFromDOutput(gradient);
+    }
+
     void backward(const float* weights, const float* inputs, const float* error,
                   float* gradient) override {
         // Re-run the forward so activations match these weights/inputs.
@@ -2489,6 +2517,8 @@ struct PNAM_HIDDEN PnamGpuEngine {
 #ifndef PNAM_CPUGRAD_NO_GPU
     std::unique_ptr<gpugrad::GpuDevice> device;
     std::vector<std::unique_ptr<GpuSideBase>> sides;
+    std::vector<std::unique_ptr<GpuSideBase>> windowSides;
+    std::vector<bool> windowUnavailable;
     std::vector<std::unique_ptr<GpuSideBase>> singleSides;  // batch-1, lazy
     std::vector<std::array<int, 3>> sideConfig;             // channels, activation, irTaps
     std::vector<float> sideHeadScale;
@@ -2527,6 +2557,26 @@ GpuSideBase& singleSideAt(PnamGpuEngine* e, int side) {
                 *e->device, e->options, 1, e->sideHeadScale[side], activation, irTaps);
     }
     return *e->singleSides[side];
+}
+GpuSideBase* windowSideAt(PnamGpuEngine* e,int side) {
+    (void)sideAt(e,side);
+    if(e->windowSides.size()<e->sides.size()){
+        e->windowSides.resize(e->sides.size());e->windowUnavailable.resize(e->sides.size());
+    }
+    const auto [channels,activation,taps]=e->sideConfig[side];
+    if(taps || e->windowUnavailable[side])return nullptr;
+    if(!e->windowSides[side]){
+        try{
+            if(channels==3)e->windowSides[side]=std::make_unique<GpuSide<3>>(
+                *e->device,e->options,e->options.batch,e->sideHeadScale[side],activation,0,
+                std::shared_ptr<gpugrad::GpuTrainingContext>{},0,true);
+            else e->windowSides[side]=std::make_unique<GpuSide<8>>(
+                *e->device,e->options,e->options.batch,e->sideHeadScale[side],activation,0,
+                std::shared_ptr<gpugrad::GpuTrainingContext>{},0,true);
+            sideAt(e,side).copyTuningTo(*e->windowSides[side]);
+        }catch(const std::exception&){e->windowSides[side].reset();e->windowUnavailable[side]=true;}
+    }
+    return e->windowSides[side].get();
 }
 const float* resolveWeights(PnamGpuEngine* e, int side, const float* weights) {
     if (weights) return weights;
@@ -3196,12 +3246,14 @@ PNAM_PUBLIC int pnam_gpu_forward_per_window(PnamGpuEngine* e, int side, const fl
         require(e && weights_batch && inputs && outputs,
                 "pnam_gpu_forward_per_window: invalid argument");
 #ifndef PNAM_CPUGRAD_NO_GPU
-        auto& single = singleSideAt(e, side);
-        const size_t count = single.count();
+        const size_t count = sideAt(e,side).count();
         const size_t inLen = sideInputLength(e, side);
-        for (int w = 0; w < e->options.batch; w++)
-            single.forward(weights_batch + size_t(w) * count, inputs + size_t(w) * inLen,
-                           outputs + size_t(w) * e->options.frames);
+        if(auto* graph=windowSideAt(e,side))graph->forward(weights_batch,inputs,outputs);
+        else {
+            auto& single=singleSideAt(e,side);
+            for (int w=0;w<e->options.batch;++w)
+                single.forward(weights_batch+size_t(w)*count,inputs+size_t(w)*inLen,outputs+size_t(w)*e->options.frames);
+        }
         e->forwards.at(side).valid = true;
         e->forwards.at(side).perWindow = true;
         e->forwards.at(side).weights.assign(weights_batch, weights_batch + size_t(e->options.batch) * count);
@@ -3251,6 +3303,11 @@ PNAM_PUBLIC int pnam_gpu_backward_per_window(PnamGpuEngine* e, int side, const f
 #ifndef PNAM_CPUGRAD_NO_GPU
         require(e->forwards.at(side).valid && e->forwards.at(side).perWindow,
                 "pnam_gpu_backward_per_window requires a matching per-window forward");
+        if(auto* graph=windowSideAt(e,side)){
+            // Replay forward: the public API permits other submissions between calls.
+            graph->backward(e->forwards.at(side).weights.data(),e->forwards.at(side).inputs.data(),error,gradient_batch);
+            return finishStepStatus(e,gradient_batch,size_t(e->options.batch)*graph->count(),nullptr,nullptr,nullptr);
+        }
         auto& single = singleSideAt(e, side);
         const size_t count = single.count();
         const size_t inLen = sideInputLength(e, side);
@@ -3763,7 +3820,17 @@ PNAM_PUBLIC int pnam_fir_fft_backward(PnamFirFft* p,const float* grad,float* dx,
 
 using PnamTrainingGroup = cpugrad::pnam::TrainingParameterGroup;
 
+struct HostTrainingPolicy {
+    std::vector<float*> shadows;
+    std::vector<size_t> groups;
+    size_t* updates=nullptr;
+    double* typical=nullptr;
+    size_t* seen=nullptr;
+    double decay=0.;
+};
 struct PnamHostParametric {
+    HostTrainingPolicy policy;
+    std::vector<float> mixedLevels;
     bool gradientsOnly=false;
     bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GPU
@@ -4832,6 +4899,8 @@ PNAM_PUBLIC int pnam_host_parametric_run_schedule(PnamHostParametric* p,
 
 
 struct PnamHostCpu {
+    HostTrainingPolicy policy;
+    std::vector<float> mixedLevels;
     bool gradientsOnly=false;
     bool legacyClock=false,strictFinite=false;
 #ifndef PNAM_CPUGRAD_NO_GRAPH
@@ -5192,6 +5261,228 @@ template<class Session> static void restrictOptimizer(Session* p,const size_t* i
         previous=i;end=offset+len;
     }
 }
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+struct MixedCaptureRow {
+    size_t capture, start, count;
+    PnamHyper::Row hyper[2];
+    PnamFilm::Row film;
+    std::vector<float> weights[2], gradients[2];
+};
+static std::vector<MixedCaptureRow> mixedRows(const size_t* captures,size_t count){
+    std::vector<MixedCaptureRow> rows;
+    for(size_t start=0;start<count;){
+        size_t end=start+1;
+        while(end<count && captures[end]==captures[start])++end;
+        MixedCaptureRow row;row.capture=captures[start];row.start=start;row.count=end-start;
+        rows.push_back(std::move(row));start=end;
+    }
+    return rows;
+}
+struct MixedLoss {
+    size_t count,frames;
+    std::vector<float> target,coeff,spectralCoeff,level;
+    bool spectral=false;
+    template<class Session> MixedLoss(Session* p, const std::vector<MixedCaptureRow>& rows,
+            const uint32_t* positions,size_t n,size_t frames_):count(n),frames(frames_),
+            target(n*frames),coeff(n*PNAM_COEFFS),spectralCoeff(n*PNAM_COEFFS,0.f),level(n,1.f){
+        for(const auto& row:rows){
+            const auto& c=p->captures.at(row.capture);
+            require(c.valid,"invalid mixed capture");
+            const float* t;
+            if constexpr(std::is_same_v<Session,PnamHostCpu>) t=c.target;
+#ifndef PNAM_CPUGRAD_NO_GPU
+            else t=c.hostTarget?c.hostTarget:c.fallbackTarget;
+#endif
+            require(t,"missing native mixed target");
+            for(size_t j=0;j<row.count;++j){
+                const size_t w=row.start+j;
+                require(positions[w]<=c.maxStart,"mixed window outside capture");
+                std::copy_n(t+positions[w],frames,target.data()+w*frames);
+            }
+            auto* co=coeff.data()+row.start*PNAM_COEFFS;
+            native_batch_coefficients(c.baseCoeffs.data(),co,row.count,size_t(p->batch),frames,
+                c.dynamicLoss,c.floorDbfs,c.levelWeight,t,positions+row.start);
+            for(size_t j=0;j<row.count;++j){
+                const size_t w=row.start+j;
+                auto* wave=coeff.data()+w*PNAM_COEFFS;
+                auto* spec=spectralCoeff.data()+w*PNAM_COEFFS;
+                level[w]=p->mixedLevels.at(row.capture);
+                spec[3]=wave[3];spec[6]=wave[6];
+                spectral=spectral || wave[3]!=0.f;
+                wave[3]=0.f;
+                wave[6]*=float(row.count)/float(count);
+            }
+        }
+    }
+    int gradient(PnamCpuPool* pool,const float* pred,PnamSpectral* const* states,bool convergence,float* grad){
+        int rc=pnam_cpu_pool_loss(pool,pred,target.data(),coeff.data(),count,frames,nullptr,convergence,grad);
+        if(rc!=PNAM_OK || !spectral)return rc;
+        std::vector<float> x(count*frames),y(count*frames),g(count*frames);
+        for(size_t w=0;w<count;++w)for(size_t j=0;j<frames;++j){
+            const auto k=w*frames+j;x[k]=pred[k]*level[w];y[k]=target[k]*level[w];
+        }
+        rc=pnam_cpu_pool_loss(pool,x.data(),y.data(),spectralCoeff.data(),count,frames,states,convergence,g.data());
+        if(rc!=PNAM_OK)return rc;
+        for(size_t w=0;w<count;++w)for(size_t j=0;j<frames;++j)
+            grad[w*frames+j]+=level[w]*g[w*frames+j];
+        return PNAM_OK;
+    }
+};
+template<class Session> static void mixedCondition(Session* p,std::vector<MixedCaptureRow>& rows,unsigned mask,bool film){
+    for(int s=0;s<2;++s)if(film?s==0:bool(mask&(1u<<s)))p->groups[s].gather();
+    for(auto& row:rows){
+        for(int s=0;s<2;++s)if(mask&(1u<<s)){
+            row.weights[s].resize(p->gradients[s].size());
+            row.gradients[s].resize(p->gradients[s].size());
+        }
+        const auto& c=p->captures.at(row.capture);
+        if(film)p->film->forwardRow(p->groups[0].data(),c.controls.data(),row.film,
+            row.weights[0].empty()?nullptr:row.weights[0].data(),row.weights[1].empty()?nullptr:row.weights[1].data());
+        else for(int s=0;s<2;++s)if(mask&(1u<<s)){
+            if(p->hyper[s])p->hyper[s]->forwardRow(p->groups[s].data(),c.controls.data(),row.hyper[s],row.weights[s].data());
+            else std::copy_n(p->groups[s].data(),row.weights[s].size(),row.weights[s].data());
+        }
+    }
+}
+template<class Session> static void mixedConditionBackward(Session* p,std::vector<MixedCaptureRow>& rows,
+        unsigned mask,bool film,cpugrad::pnam::GradientAccumulator& acc){
+    for(auto& row:rows){
+        for(auto& group:p->groups)if(group.bound)std::fill(group.gradient.begin(),group.gradient.end(),0.f);
+        if(film)p->film->backwardRow(p->groups[0].data(),row.film,
+            row.gradients[0].empty()?nullptr:row.gradients[0].data(),
+            row.gradients[1].empty()?nullptr:row.gradients[1].data(),p->groups[0].gradient.data());
+        else for(int s=0;s<2;++s)if(p->groups[s].bound){
+            if(mask&(1u<<s)){
+                if(p->hyper[s])p->hyper[s]->backwardRow(p->groups[s].data(),row.hyper[s],row.gradients[s].data(),p->groups[s].gradient.data());
+                else std::copy(row.gradients[s].begin(),row.gradients[s].end(),p->groups[s].gradient.begin());
+            }else std::fill(p->groups[s].gradient.begin(),p->groups[s].gradient.end(),0.f);
+        }
+        acc.add(p->gradPtrs,1.f);
+    }
+}
+static int mixedWhole(PnamHostCpu* p,const size_t* captures,const uint32_t* positions,size_t count,
+        cpugrad::pnam::GradientAccumulator& acc){
+    auto rows=mixedRows(captures,count);
+    MixedLoss loss(p,rows,positions,count,p->frames);
+    mixedCondition(p,rows,p->mask,p->mode==2);
+    const size_t frames=p->frames;
+    if(loss.spectral)p->ensureSpectral(count);
+    std::vector<PnamA2Kernel*> kernels;
+    std::vector<const float*> weights,inputs,errors;
+    std::vector<float*> outputs,grads;
+    std::vector<std::vector<float>> prediction(2),error(2),gradRows(2);
+    for(int s:{1,0})if(p->mask&(1u<<s)){
+        prediction[s].resize(count*frames);error[s].resize(count*frames);
+        gradRows[s].resize(count*p->acousticCount(s));
+        for(auto& row:rows)for(size_t j=0;j<row.count;++j){
+            const size_t w=row.start+j;
+            kernels.push_back(p->kernel(s,1,w));
+            weights.push_back(row.weights[s].data());
+            inputs.push_back(p->captures[row.capture].input+positions[w]);
+            outputs.push_back(prediction[s].data()+w*frames);
+            errors.push_back(error[s].data()+w*frames);
+            grads.push_back(gradRows[s].data()+w*p->acousticCount(s));
+        }
+    }
+    int rc=pnam_cpu_pool_run(p->pool.get(),kernels.data(),weights.data(),inputs.data(),outputs.data(),kernels.size(),0);
+    if(rc!=PNAM_OK)return rc;
+    for(int s:{1,0})if(p->mask&(1u<<s)){
+        rc=loss.gradient(p->pool.get(),prediction[s].data(),loss.spectral?p->spectralPtrs.data():nullptr,p->convergence,error[s].data());
+        if(rc!=PNAM_OK)return rc;
+    }
+    rc=pnam_cpu_pool_run(p->pool.get(),kernels.data(),nullptr,errors.data(),grads.data(),kernels.size(),1);
+    if(rc!=PNAM_OK)return rc;
+    for(int s:{1,0})if(p->mask&(1u<<s))for(auto& row:rows)
+        for(size_t w=row.start;w<row.start+row.count;++w)
+            for(size_t j=0;j<row.gradients[s].size();++j)
+                row.gradients[s][j]+=gradRows[s][w*row.gradients[s].size()+j];
+    mixedConditionBackward(p,rows,p->mask,p->mode==2,acc);
+    return PNAM_OK;
+}
+#ifndef PNAM_CPUGRAD_NO_GPU
+static int mixedWhole(PnamHostParametric* p,const size_t* captures,const uint32_t* positions,size_t count,
+        cpugrad::pnam::GradientAccumulator& acc){
+    auto rows=mixedRows(captures,count);
+    MixedLoss loss(p,rows,positions,count,p->frames);
+    mixedCondition(p,rows,p->mask,bool(p->film));
+    if(!p->irPool)p->irPool.reset(pnam_cpu_pool_create(size_t(p->batchWorkers)));
+    require(bool(p->irPool),"native mixed loss pool");
+    if(loss.spectral)while(p->irSpectral.size()<count){
+        auto* state=mrstft_create_floor(int(p->frames),0,p->batchFloor);
+        require(state,"native mixed spectral state");
+        p->irSpectral.emplace_back(state,mrstft_destroy);
+        require(!p->batchResidual || mrstft_enable_residual(state)==PNAM_OK,"native mixed residual state");
+        p->irSpectralPtrs.push_back(state);
+    }
+    const size_t frames=p->frames,in=frames+PNAM_RECEPTIVE_FIELD;
+    std::vector<float> input(count*in);
+    for(const auto& row:rows){
+        const auto& c=p->captures[row.capture];
+        const float* x=c.hostInput?c.hostInput:c.fallbackInput;
+        require(x,"missing native mixed input");
+        for(size_t w=row.start;w<row.start+row.count;++w)
+            std::copy_n(x+positions[w],in,input.data()+w*in);
+    }
+    for(int s:{1,0})if(p->mask&(1u<<s)){
+        const size_t n=p->gradients[s].size();
+        std::vector<float> weights(count*n),prediction(count*frames),error(count*frames),gradient(count*n);
+        for(const auto& row:rows)for(size_t w=row.start;w<row.start+row.count;++w)
+            std::copy_n(row.weights[s].data(),n,weights.data()+w*n);
+        struct Run{PnamGpuEngine* engine;int slot;size_t offset,valid,capacity;GpuSideBase* graph;
+            std::vector<float> x,w,y,d,g;};
+        std::vector<Run> runs;
+        const auto add=[&](PnamGpuEngine* engine,int slot,size_t offset,size_t capacity){
+            if(offset>=count)return;
+            Run r{engine,slot,offset,std::min(capacity,count-offset),capacity,windowSideAt(engine,slot)};
+            r.x.resize(capacity*in);r.w.resize(capacity*n);r.y.resize(capacity*frames);
+            r.d.resize(capacity*frames);r.g.resize(capacity*n);
+            std::copy_n(input.data()+offset*in,r.valid*in,r.x.data());
+            std::copy_n(weights.data()+offset*n,r.valid*n,r.w.data());
+            runs.push_back(std::move(r));
+        };
+        if(p->split){for(auto& part:p->parts)if(part.side==s)add(part.engine,part.nativeSide,part.offset,part.batch);}
+        else {auto* e=p->conditionerEngine(s);add(e,e->packed?s:0,0,p->batch);}
+        require(!runs.empty(),"native mixed GPU partition");
+        for(auto& r:runs){
+            if(r.graph)r.graph->forward(r.w.data(),r.x.data(),r.y.data());
+            else {auto& one=singleSideAt(r.engine,r.slot);
+                for(size_t w=0;w<r.valid;++w)one.forward(r.w.data()+w*n,r.x.data()+w*in,r.y.data()+w*frames);}
+            std::copy_n(r.y.data(),r.valid*frames,prediction.data()+r.offset*frames);
+        }
+        int rc;
+        if(loss.spectral && !p->hostIr && runs.size()==1 && runs[0].graph && runs[0].capacity==count){
+            // The MRSTFT sees normalized audio for every window together.
+            // Apply capture weights and normalization's adjoint afterwards.
+            rc=pnam_cpu_pool_loss(p->irPool.get(),prediction.data(),loss.target.data(),loss.coeff.data(),
+                    count,frames,nullptr,p->convergence,error.data());
+            if(rc!=PNAM_OK)return rc;
+            std::vector<float> x(count*frames),y(count*frames),g(count*frames);
+            for(size_t w=0;w<count;++w)for(size_t j=0;j<frames;++j){
+                const size_t k=w*frames+j;x[k]=prediction[k]*loss.level[w];y[k]=loss.target[k]*loss.level[w];
+            }
+            runs[0].graph->mixedSpectral(runs[0].x.data(),x.data(),y.data(),g.data());
+            for(size_t w=0;w<count;++w){
+                const auto* co=loss.spectralCoeff.data()+w*PNAM_COEFFS;
+                const float scale=co[3]*co[6]*loss.level[w];
+                for(size_t j=0;j<frames;++j)error[w*frames+j]+=scale*g[w*frames+j];
+            }
+        }else rc=loss.gradient(p->irPool.get(),prediction.data(),loss.spectral?p->irSpectralPtrs.data():nullptr,p->convergence,error.data());
+        if(rc!=PNAM_OK)return rc;
+        for(auto& r:runs){
+            std::copy_n(error.data()+r.offset*frames,r.valid*frames,r.d.data());
+            if(r.graph)r.graph->backwardSaved(r.d.data(),r.g.data());
+            else {auto& one=singleSideAt(r.engine,r.slot);
+                for(size_t w=0;w<r.valid;++w)one.backward(r.w.data()+w*n,r.x.data()+w*in,r.d.data()+w*frames,r.g.data()+w*n);}
+            std::copy_n(r.g.data(),r.valid*n,gradient.data()+r.offset*n);
+        }
+        for(auto& row:rows)for(size_t w=row.start;w<row.start+row.count;++w)
+            for(size_t j=0;j<n;++j)row.gradients[s][j]+=gradient[w*n+j];
+    }
+    mixedConditionBackward(p,rows,p->mask,bool(p->film),acc);
+    return PNAM_OK;
+}
+#endif
+#endif
 template<class Session, class Step> static int mixedBatch(Session* p, const size_t* captures,
         const uint32_t* positions, size_t count, size_t step, double audioRate,
         double hyperRate, double decay, double clip, int useClip, int adamw, Step run) {
@@ -5200,8 +5491,18 @@ template<class Session, class Step> static int mixedBatch(Session* p, const size
     cpugrad::pnam::GradientAccumulator accumulator(p->sizes);
     struct Reset {Session* p; ~Reset(){p->gradientsOnly=false;}} reset{p};
     p->gradientsOnly=true;
+    // Distinct parameter rows can share one acoustic pass and the loss's
+    // spectral norm. Keep the old exact microbatch path for IR and old jobs.
+    bool whole=false;
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    whole=!p->mixedLevels.empty() && !p->irTail && captures[0]!=captures[count-1];
+    if(whole){
+        const int rc=mixedWhole(p,captures,positions,count,accumulator);
+        if(rc!=PNAM_OK)return rc;
+    }
+#endif
     // The host packs consecutive windows of each capture together.
-    for(size_t start=0;start<count;){
+    if(!whole)for(size_t start=0;start<count;){
         size_t end=start+1;
         while(end<count && captures[end]==captures[start])++end;
         int rc=run(captures[start],positions+start,end-start);
@@ -5209,12 +5510,71 @@ template<class Session, class Step> static int mixedBatch(Session* p, const size
         accumulator.add(p->gradPtrs,float(end-start)/float(count));
         start=end;
     }
+    auto& policy=p->policy;
+    if(policy.seen){
+        if(!cpugrad::pnam::adaptive_clip(accumulator.mutable_pointers(),p->sizes,policy.groups,
+                 policy.typical,policy.seen,clip,useClip))return PNAM_ERR_NONFINITE;
+        useClip=0;
+    }
     const auto gradients=accumulator.pointers();
     for(size_t i=0;i<p->rates.size();++i)p->rates[i]=p->baseRate[i]?audioRate:hyperRate;
-    return pnam_adam_grouped(p->params.data(),gradients.data(),p->moments.data(),p->variances.data(),
+    const int rc=pnam_adam_grouped(p->params.data(),gradients.data(),p->moments.data(),p->variances.data(),
         p->sizes.data(),p->rates.data(),p->sizes.size(),step,decay,clip,useClip,p->wide,adamw,1);
+    if(rc==PNAM_OK && policy.updates){
+        for(size_t i=0;i<p->sizes.size();++i)
+            cpugrad::pnam::ema_update(policy.shadows[i],p->params[i],p->sizes[i],policy.decay,*policy.updates);
+        ++*policy.updates;
+    }
+    return rc;
+}
+template<class Session> static void bindTrainingPolicy(Session* p,
+        const size_t* live,const size_t* shadow,const size_t* sizes,const size_t* groups,size_t count,
+        size_t stepsPerEpoch,size_t* updates,double* typical,size_t* seen){
+    HostTrainingPolicy policy;
+    policy.updates=updates;policy.typical=typical;policy.seen=seen;
+    policy.decay=cpugrad::pnam::ema_decay(stepsPerEpoch);
+    for(size_t i=0;i<p->sizes.size();++i){
+        const auto address=reinterpret_cast<uintptr_t>(p->params[i]);
+        size_t j=0;
+        for(;j<count;++j){
+            if(address<live[j] || (address-live[j])%sizeof(float))continue;
+            const size_t offset=(address-live[j])/sizeof(float);
+            if(offset<=sizes[j] && p->sizes[i]<=sizes[j]-offset){
+                require(groups[j]<2,"invalid training policy group");
+                policy.groups.push_back(groups[j]);
+                if(updates){require(shadow[j],"missing EMA buffer");
+                    policy.shadows.push_back(reinterpret_cast<float*>(shadow[j])+offset);}
+                break;
+            }
+        }
+        require(j<count,"training policy optimizer view not found");
+    }
+    p->policy=std::move(policy);
 }
 extern "C" {
+PNAM_PUBLIC int pnam_host_mixed_levels(PnamHostParametric* gpu,PnamHostCpu* cpu,const float* levels,size_t count){
+    return guard([&]{
+        require(bool(gpu)!=bool(cpu) && levels && count,"invalid mixed capture levels");
+        for(size_t i=0;i<count;++i)require(std::isfinite(levels[i]) && levels[i]>0.f,"invalid mixed level");
+        auto& dst=gpu?gpu->mixedLevels:cpu->mixedLevels;
+        dst.assign(levels,levels+count);return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_host_training_policy(PnamHostParametric* gpu,PnamHostCpu* cpu,
+        const size_t* live,const size_t* shadow,const size_t* sizes,const size_t* groups,size_t count,
+        size_t stepsPerEpoch,size_t* updates,double* typical,size_t* seen){
+    return guard([&]{
+        require(bool(gpu)!=bool(cpu) && live && sizes && groups && count && stepsPerEpoch &&
+            (!updates || shadow) && bool(typical)==bool(seen),"invalid training policy");
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+        if(gpu){bindTrainingPolicy(gpu,live,shadow,sizes,groups,count,stepsPerEpoch,updates,typical,seen);return PNAM_OK;}
+#endif
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+        if(cpu){bindTrainingPolicy(cpu,live,shadow,sizes,groups,count,stepsPerEpoch,updates,typical,seen);return PNAM_OK;}
+#endif
+        return fail("native training policy unavailable");
+    });
+}
 PNAM_PUBLIC int pnam_host_mixed_step(PnamHostParametric* gpu,PnamHostCpu* cpu,const size_t* captures,
         const uint32_t* positions,size_t count,size_t step,double audioRate,double hyperRate,
         double decay,double clip,int useClip,int adamw){
