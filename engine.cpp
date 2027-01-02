@@ -321,6 +321,21 @@ PNAM_PUBLIC int pnam_training_window_counts_v1(size_t length,size_t context,size
     return guard([&]{require(train&&validation,"Missing window counts");
         pnam::training_dataset::window_counts(length,context,frames,*train,*validation);return PNAM_OK;});
 }
+PNAM_PUBLIC int pnam_training_corpus_energies_v1(const float* const* targets,const size_t* lengths,
+    const uint8_t* mute,size_t count,int segment,double coefficient,double floor_db,double* out){
+    return guard([&]{pnam::training_dataset::corpus_energies(targets,lengths,mute,count,segment,coefficient,floor_db,out);
+        return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_loss_scales_v1(const float* target,size_t count,const char* settings,
+    int synthetic,const double* noise,int modern,double* out){
+    return guard([&]{require(target&&count&&settings&&out&&(synthetic==0||synthetic==1)&&(modern==0||modern==1),
+        "Invalid capture loss scale arguments");
+        pnam::training_dataset::loss_scales(target,count,pnam::training_dataset::Json::parse(settings),
+            synthetic!=0,noise,modern!=0,out);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_esr_reduce_v1(const double* pairs,size_t count,double denominator,double* out){
+    return guard([&]{pnam::training_dataset::esr_reduce(pairs,count,denominator,out);return PNAM_OK;});
+}
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db) {
     return guard([&]{

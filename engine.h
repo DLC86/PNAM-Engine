@@ -141,6 +141,18 @@ PNAM_PUBLIC int pnam_training_audio_power_v1(const float* data,size_t count,int 
 PNAM_PUBLIC int pnam_training_audio_normalization_v1(const float* data,size_t count,const double* saved,double* out);
 PNAM_PUBLIC int pnam_training_audio_scale_v1(float* data,size_t count,double factor);
 PNAM_PUBLIC int pnam_training_window_counts_v1(size_t length,size_t context,size_t frames,size_t* train,size_t* validation);
+/* Corpus loss energies: interleaved raw/pre-emphasized doubles per
+ * capture. segment=1 produces mute-reference energies only (real rows
+ * zero). PCM targets and lengths are borrowed only during this call. */
+PNAM_PUBLIC int pnam_training_corpus_energies_v1(const float* const* targets,const size_t* lengths,
+    const uint8_t* mute,size_t count,int segment,double coefficient,double floor_db,double* out);
+/* Waveform and spectral scales; nullable noise is an unavailable
+ * measurement. modern=0 applies legacy MSE RMS normalization only. */
+PNAM_PUBLIC int pnam_training_loss_scales_v1(const float* target,size_t count,const char* settings,
+    int synthetic,const double* noise,int modern,double* out);
+/* Interleaved Lite/Full error pairs; divide ordered sums by capture
+ * power, or by capture count when aggregating a split. */
+PNAM_PUBLIC int pnam_training_esr_reduce_v1(const double* pairs,size_t count,double denominator,double* out);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);

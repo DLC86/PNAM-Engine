@@ -182,4 +182,88 @@ inline void window_counts(size_t length,size_t context,size_t frames,size_t& tra
     const size_t target=length>context?length-context:0;
     train=target/frames;validation=train+(target%frames!=0);
 }
+// Corpus normalization deliberately keeps raw and emphasized medians
+// independent, and uses the lower raw median for the energy floor.
+inline double mean_power(const float* x,size_t n){
+    return power(x,n,false)/double(n);
+}
+inline double median(std::vector<double> values){
+    require(!values.empty(),"Missing reference energy");
+    std::sort(values.begin(),values.end());
+    const size_t mid=values.size()/2;
+    return values.size()%2?values[mid]:(values[mid-1]+values[mid])/2.;
+}
+inline void corpus_energies(const float* const* targets,const size_t* lengths,const uint8_t* mute,
+    size_t count,int segment,double coefficient,double floor_db,double* out){
+    require(targets&&lengths&&mute&&out&&count&&(segment==0||segment==1),"Invalid corpus energy layout");
+    require(count<=std::numeric_limits<size_t>::max()/2,"Corpus too large");
+    std::vector<double> raw,emph;
+    const float pre=static_cast<float>(coefficient);
+    for(size_t i=0;i<count;++i){
+        out[2*i]=out[2*i+1]=0.;
+        if(mute[i])continue;
+        const double a=mean_power(targets[i],lengths[i]);
+        if(segment){
+            if(std::isfinite(a)&&a>0.)raw.push_back(a);
+            continue;
+        }
+        require(lengths[i]>1,"Dual File ESR requires positive energy in real captures");
+        const auto* y=targets[i];
+        const double b=pairwise(0,lengths[i]-1,[&](size_t j){
+            const float hp=y[j+1]-pre*y[j];const double d=hp;return d*d;
+        })/double(lengths[i]-1);
+        require(std::isfinite(a)&&std::isfinite(b)&&a>0.&&b>0.,
+                "Dual File ESR requires positive energy in real captures");
+        raw.push_back(a);emph.push_back(b);out[2*i]=a;out[2*i+1]=b;
+    }
+    require(!raw.empty(),segment?"Synthetic Mute ESR needs positive reference energy":
+                                "Dual File ESR requires positive energy in real captures");
+    const double ref=median(raw);
+    const double ref_hp=segment?ref:median(emph);
+    std::sort(raw.begin(),raw.end());
+    const double floor=raw[(raw.size()-1)/2]*std::pow(10.,-floor_db/10.);
+    for(size_t i=0;i<count;++i){
+        if(mute[i]){out[2*i]=ref;out[2*i+1]=ref_hp;}
+        else if(!segment){
+            const double scale=std::max(1.,floor/out[2*i]);
+            out[2*i]*=scale;out[2*i+1]*=scale;
+        }
+    }
+}
+inline void loss_scales(const float* target,size_t n,const Json& settings,bool synthetic,
+                        const double* noise,bool modern,double* out){
+    const double ref=std::pow(10.,-18./10.);
+    const bool reference_mute=synthetic&&truth(get(settings,"synthetic_mute_reference_rms"));
+    const bool rms_enabled=truth(get(settings,"rms_loss_normalization"));
+    out[0]=out[1]=1.;
+    if(!modern){
+        if(rms_enabled&&!reference_mute){
+            const double total=mean_power(target,n);
+            out[0]=std::pow(ref/std::max(std::pow(10.,-58./10.),total),
+                number(settings.at("rms_loss_normalization_exponent"))/2.);
+        }
+        return;
+    }
+    const double total=reference_mute?ref:mean_power(target,n);
+    require(std::isfinite(total),"Cannot normalize capture with non-finite power");
+    const double rms=rms_enabled?std::pow(ref/std::max(total,std::pow(10.,-58./10.)),
+        number(get(settings,"rms_loss_normalization_exponent",2.))/2.):1.;
+    double reliability=1.;
+    if(truth(get(settings,"snr_weighted_loss_normalization"))&&!synthetic&&noise){
+        require(std::isfinite(*noise)&&*noise>=0.,"Invalid scaled noise power");
+        reliability=total>0.?std::max(0.,1.-*noise/total):(*noise>0.?0.:1.);
+    }
+    out[0]=rms*std::max(.1,reliability);out[1]=std::max(.2,std::sqrt(reliability));
+}
+// Each capture is reduced in original window order. For split means,
+// each capture contributes equally, regardless of its duration or power.
+// Nonfinite results are passed through to the worker's existing epoch guard.
+inline void esr_reduce(const double* pairs,size_t n,double denominator,double* out){
+    require(pairs&&out&&n&&n<=std::numeric_limits<size_t>::max()/2&&!(denominator<=0.),
+            "Invalid ESR reduction");
+    double a=0.,b=0.;
+    for(size_t i=0;i<n;++i){a+=pairs[2*i];b+=pairs[2*i+1];}
+    out[0]=a/denominator;out[1]=b/denominator;
+}
+
 }
