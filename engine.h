@@ -684,6 +684,14 @@ PNAM_PUBLIC int pnam_training_telemetry_late_v1(PnamTrainingTelemetry* t,int sid
 PNAM_PUBLIC size_t pnam_training_telemetry_history_count_v1(const PnamTrainingTelemetry* t);
 PNAM_PUBLIC int pnam_training_telemetry_history_v1(const PnamTrainingTelemetry* t,PnamTrainingHistoryRowV1* out,size_t count,double* best_train);
 PNAM_PUBLIC int pnam_training_telemetry_due_v1(uint64_t every,uint64_t epoch,uint64_t last,int method,int* due);
+/* Worker file transactions. JSON byte input is already serialized by the caller.
+ * publish reconstructs the best model from selected epoch snapshots; prune is
+ * called only after the resume checkpoint and best model are durable. */
+PNAM_PUBLIC int pnam_training_file_write_v1(const char* path,const char* data,size_t bytes);
+PNAM_PUBLIC int pnam_training_file_candidate_v1(const char* directory,uint64_t epoch,const char* data,size_t bytes);
+PNAM_PUBLIC int pnam_training_file_publish_v1(const char* directory,const char* destination,uint64_t full,uint64_t lite);
+PNAM_PUBLIC int pnam_training_file_prune_v1(const char* directory,const uint64_t* retained,size_t count);
+PNAM_PUBLIC int pnam_training_file_late_v1(const char* directory,uint64_t epoch,int side,double value);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise

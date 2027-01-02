@@ -25,6 +25,7 @@
 #include "training_state.h"
 #include "training_session.h"
 #include "training_telemetry.h"
+#include "training_files.h"
 #include "checkpoint_npz.h"
 #include "training_checkpoint.h"
 #include "ConditionerActivation.h"
@@ -5112,6 +5113,22 @@ PNAM_PUBLIC int pnam_training_telemetry_history_v1(const PnamTrainingTelemetry* 
 }
 PNAM_PUBLIC int pnam_training_telemetry_due_v1(uint64_t every,uint64_t epoch,uint64_t last,int method,int* due) {
     return guard([&] {require(due,"Missing evaluation cadence destination");*due=int(pnam::training_telemetry::due(every,epoch,last,method));return PNAM_OK;});
+}
+
+PNAM_PUBLIC int pnam_training_file_write_v1(const char* path,const char* data,size_t bytes) {
+    return guard([&] {pnam::training_files::write(path,data,bytes);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_file_candidate_v1(const char* directory,uint64_t epoch,const char* data,size_t bytes) {
+    return guard([&] {pnam::training_files::save_candidate(directory,epoch,data,bytes);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_file_publish_v1(const char* directory,const char* destination,uint64_t full,uint64_t lite) {
+    return guard([&] {pnam::training_files::publish(directory,destination,full,lite);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_file_prune_v1(const char* directory,const uint64_t* retained,size_t count) {
+    return guard([&] {pnam::training_files::prune(directory,retained,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_file_late_v1(const char* directory,uint64_t epoch,int side,double value) {
+    return guard([&] {pnam::training_files::late_train(directory,epoch,side,value);return PNAM_OK;});
 }
 
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,

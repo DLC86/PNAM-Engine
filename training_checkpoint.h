@@ -2,45 +2,19 @@
 #pragma once
 #include "checkpoint_npz.h"
 #include "training_state.h"
-#include <atomic>
-#include <chrono>
+#include "atomic_file.h"
 #include <cmath>
-#include <random>
-#include <thread>
 #include <system_error>
 
 namespace pnam::checkpoint {
 namespace fs=std::filesystem;
 inline void write_atomic(const char* path,const PnamCheckpointEntryV1* entries,size_t count) {
     require(path&&*path,"Missing checkpoint destination");
-    const auto dst=fs::u8path(path);
-    auto parent=dst.parent_path();if(parent.empty())parent=".";
-    fs::create_directories(parent);
-    // Exclusively reserve a sibling directory, so no other writer can choose
-    // the same temporary path. A rename within this filesystem is atomic.
-    static std::atomic<uint64_t> serial{0};
-    std::random_device random;
-    fs::path dir;
-    for(int i=0;i<32;++i) {
-        auto candidate=parent/(".pnam-checkpoint-"+std::to_string(random())+"-"+
-                              std::to_string(serial.fetch_add(1,std::memory_order_relaxed)));
-        std::error_code ec;
-        if(fs::create_directory(candidate,ec)){dir=std::move(candidate);break;}
-        if(ec&&ec!=std::errc::file_exists)throw fs::filesystem_error("Checkpoint temporary directory",candidate,ec);
-    }
-    require(!dir.empty(),"Cannot reserve checkpoint temporary directory");
-    struct Cleanup {fs::path dir;~Cleanup(){std::error_code ec;fs::remove_all(dir,ec);}} cleanup{dir};
-    auto temp=dir/"archive.npz";
-    const auto utf8=temp.u8string();
-    auto name=std::string(utf8.begin(),utf8.end());
-    write_archive(name.c_str(),entries,count);
-    std::error_code ec;
-    for(int i=0;i<40;++i) {
-        fs::rename(temp,dst,ec);
-        if(!ec)return;
-        if(i<39)std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
-    throw fs::filesystem_error("Cannot replace durable checkpoint",temp,dst,ec);
+    pnam::atomic_file::replace(fs::u8path(path),".pnam-checkpoint-",[&](const fs::path& temp){
+        const auto utf8=temp.u8string();
+        auto name=std::string(utf8.begin(),utf8.end());
+        write_archive(name.c_str(),entries,count);
+    });
 }
 inline size_t find(const Reader& reader,const std::string& name) {
     for(size_t i=0;i<reader.count();++i)if(reader.entry(i).name==name)return i;
