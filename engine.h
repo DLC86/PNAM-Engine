@@ -127,6 +127,20 @@ PNAM_PUBLIC int pnam_export_finalize_v1(const char* payload_json,const char* req
  * non-float32 doubles, metadata and config numbers. Same borrowed UTF-8
  * lifetime as the finalizer. */
 PNAM_PUBLIC int pnam_export_compact_v1(const char* payload_json,const char** out);
+/* Native preparation of decoded mono training audio. The owned capture
+ * retains stable mutable float32 x/y and control views until destroy.
+ * row_json uses the frozen row's crop, delay, compensation and controls;
+ * params_json is the serialized neural control order. */
+typedef struct PnamTrainingCapture PnamTrainingCapture;
+PNAM_PUBLIC PnamTrainingCapture* pnam_training_capture_create_v1(const float* input,const float* target,
+    size_t count,int rate,size_t context,const char* row_json,const char* params_json);
+PNAM_PUBLIC void pnam_training_capture_destroy_v1(PnamTrainingCapture* capture);
+PNAM_PUBLIC int pnam_training_capture_views_v1(PnamTrainingCapture* capture,float** x,float** y,
+    size_t* count,float** params,size_t* params_count);
+PNAM_PUBLIC int pnam_training_audio_power_v1(const float* data,size_t count,int square32,double* out);
+PNAM_PUBLIC int pnam_training_audio_normalization_v1(const float* data,size_t count,const double* saved,double* out);
+PNAM_PUBLIC int pnam_training_audio_scale_v1(float* data,size_t count,double factor);
+PNAM_PUBLIC int pnam_training_window_counts_v1(size_t length,size_t context,size_t frames,size_t* train,size_t* validation);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);

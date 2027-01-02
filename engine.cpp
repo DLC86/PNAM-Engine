@@ -22,6 +22,7 @@
 #include "metadata_metrics.h"
 #include "export_finalization.h"
 #include "export_weight_compaction.h"
+#include "training_dataset.h"
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
@@ -90,6 +91,9 @@ static_assert(int(PNAM_LOSS_DUAL_FILE_ESR_LEVEL) == int(cpugrad::pnam::Loss_DUAL
 namespace {
 
 thread_local std::string g_error;
+// Internal TLS, not function-local under dllexport (clang-cl rejects that).
+thread_local std::string g_finalized_export;
+thread_local std::string g_compacted_export;
 
 int fail(const std::string& message, int status = PNAM_ERR) {
     g_error = message;
@@ -256,12 +260,11 @@ PNAM_PUBLIC int pnam_export_finalize_v1(const char* payload_json,const char* req
     return guard([&]{
         require(payload_json&&request_json&&out,"Missing export finalization arguments");
         *out=nullptr;
-        thread_local std::string exported;
         using namespace pnam::export_finalization;
         auto payload=finalize(Json::parse(payload_json),Json::parse(request_json),date_now());
         pnam::export_weight_compaction::compact(payload);
-        exported=payload.dump();
-        *out=exported.c_str();
+        g_finalized_export=payload.dump();
+        *out=g_finalized_export.c_str();
         return PNAM_OK;
     });
 }
@@ -270,15 +273,54 @@ PNAM_PUBLIC int pnam_export_compact_v1(const char* payload_json,const char** out
     return guard([&]{
         require(payload_json&&out,"Missing export compaction arguments");
         *out=nullptr;
-        thread_local std::string compacted;
         auto payload=pnam::export_weight_compaction::Json::parse(payload_json);
         pnam::export_weight_compaction::compact(payload);
-        compacted=payload.dump();
-        *out=compacted.c_str();
+        g_compacted_export=payload.dump();
+        *out=g_compacted_export.c_str();
         return PNAM_OK;
     });
 }
 
+struct PnamTrainingCapture : pnam::training_dataset::Capture {
+    using Capture::Capture;
+};
+PNAM_PUBLIC PnamTrainingCapture* pnam_training_capture_create_v1(const float* input,const float* target,
+    size_t count,int rate,size_t context,const char* row_json,const char* params_json) {
+    PnamTrainingCapture* result=nullptr;
+    guard([&]{
+        require(row_json&&params_json,"Missing capture metadata");
+        using pnam::training_dataset::Json;
+        result=new PnamTrainingCapture(input,target,count,rate,context,Json::parse(row_json),Json::parse(params_json));
+        return PNAM_OK;
+    });
+    return result;
+}
+PNAM_PUBLIC void pnam_training_capture_destroy_v1(PnamTrainingCapture* capture){delete capture;}
+PNAM_PUBLIC int pnam_training_capture_views_v1(PnamTrainingCapture* capture,float** x,float** y,
+    size_t* count,float** params,size_t* params_count){
+    return guard([&]{
+        require(capture&&x&&y&&count&&params&&params_count,"Missing capture view");
+        *x=capture->x.data();*y=capture->y.data();*count=capture->x.size();
+        *params=capture->params.data();*params_count=capture->params.size();return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_training_audio_power_v1(const float* data,size_t count,int square32,double* out){
+    return guard([&]{
+        require(out&&(square32==0||square32==1),"Invalid audio power arguments");
+        *out=pnam::training_dataset::power(data,count,square32!=0);return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_training_audio_normalization_v1(const float* data,size_t count,const double* saved,double* out){
+    return guard([&]{require(out,"Missing normalization output");
+        *out=pnam::training_dataset::normalization(data,count,saved);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_audio_scale_v1(float* data,size_t count,double factor){
+    return guard([&]{pnam::training_dataset::scale(data,count,factor);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_window_counts_v1(size_t length,size_t context,size_t frames,size_t* train,size_t* validation){
+    return guard([&]{require(train&&validation,"Missing window counts");
+        pnam::training_dataset::window_counts(length,context,frames,*train,*validation);return PNAM_OK;});
+}
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db) {
     return guard([&]{
