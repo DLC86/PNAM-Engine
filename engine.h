@@ -116,6 +116,12 @@ PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation);
 // response is float32 mono; align its end with stimulus_count; silence -> -inf.
 // gain takes 11 dB levels measured at input gains 0, 0.1, ..., 1.0.
 // Return status, not a loudness sentinel, on invalid/nonfinite data.
+/* Finalize a packed native A2 export using already measured branch metrics.
+ * request_json contains advanced_training, measured (two entries, inactive
+ * slots null), optional capture and train_scores, and intermediate. Input
+ * weights are never modified. The returned UTF-8 JSON is borrowed until the
+ * next call on the same thread. */
+PNAM_PUBLIC int pnam_export_finalize_v1(const char* payload_json,const char* request_json,const char** out);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);
