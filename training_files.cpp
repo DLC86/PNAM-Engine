@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "training_files.h"
 #include "training_control.h"
+#include "training_progress.h"
+#include <condition_variable>
+#include <cerrno>
+#include <mutex>
+#include <thread>
+#include <chrono>
+#include <memory>
 #include "atomic_file.h"
 #include "json.hpp" // pinned NeuralAudio/nlohmann dependency
 #include <algorithm>
@@ -23,8 +30,12 @@ std::string candidate_name(uint64_t epoch) {
 void write_bytes(const fs::path& dst,const char* data,size_t bytes) {
     require(data&&bytes&&bytes<=size_t(std::numeric_limits<std::streamsize>::max()),"Invalid training JSON bytes");
     pnam::atomic_file::replace(dst,".pnam-json-",[&](const fs::path& temp){
+        errno=0;
         std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-        if(!out)throw std::runtime_error("Cannot open temporary training JSON");
+        if(!out) {
+            if(errno)throw fs::filesystem_error("Cannot open temporary training JSON",temp,std::error_code(errno,std::generic_category()));
+            throw std::runtime_error("Cannot open temporary training JSON");
+        }
         out.write(data,static_cast<std::streamsize>(bytes));out.close();
         if(!out)throw std::runtime_error("Cannot write training JSON");
     });
@@ -192,3 +203,106 @@ void export_result(PnamTrainingControl* c,bool ok,const char* error) {
     c->request=Json();c->export_path.clear();
 }
 } // namespace pnam::training_control
+
+struct PnamTrainingProgress {
+    using Clock=std::chrono::steady_clock;
+    std::filesystem::path path;
+    nlohmann::json data;
+    Clock::time_point start=Clock::now();
+    double origin=0,base=0;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread heartbeat;
+    bool started=false,stopping=false,permission_warned=false;
+    std::string pending_warning,readback,warning_buffer;
+
+    void persist(bool tolerate_permission) {
+        try {
+            pnam::training_files::save(path,data);
+            permission_warned=false;
+        } catch(const std::filesystem::filesystem_error& e) {
+            const auto code=e.code();
+            bool temporary=code==std::errc::permission_denied || code==std::errc::device_or_resource_busy;
+#ifdef _WIN32
+            temporary=temporary||(code.category()==std::system_category()&&(code.value()==32||code.value()==33));
+#endif
+            if(!tolerate_permission||!temporary)throw;
+            if(!permission_warned) {
+                pending_warning="Progress file temporarily locked; retrying without stopping training.";
+                permission_warned=true;
+            }
+        }
+    }
+    void tick() {
+        const double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+        data["elapsed"]=base+seconds;
+        data["elapsed_sample_time"]=origin+seconds;
+        persist(true);
+    }
+    void join() {
+        {std::lock_guard lock(mutex);stopping=true;}
+        cv.notify_all();
+        if(heartbeat.joinable())heartbeat.join();
+    }
+    ~PnamTrainingProgress(){join();}
+};
+
+namespace pnam::training_progress {
+using pnam::training_files::require;
+using Json=nlohmann::json;
+PnamTrainingProgress* create(const char* path,const char* initial,double origin) {
+    require(initial&&std::isfinite(origin),"Invalid progress initialization");
+    auto p=std::make_unique<PnamTrainingProgress>();
+    p->path=pnam::training_files::path(path);
+    p->data=pnam::training_control::object(initial);
+    if(!p->data.contains("completed_epoch"))p->data["completed_epoch"]=0;
+    const auto elapsed=p->data.value("elapsed",Json());
+    if(!elapsed.is_null())p->base=elapsed.get<double>();
+    require(std::isfinite(p->base),"Invalid progress elapsed time");
+    p->origin=origin;p->start=PnamTrainingProgress::Clock::now();
+    return p.release();
+}
+void destroy(PnamTrainingProgress* p){delete p;}
+void start(PnamTrainingProgress* p) {
+    require(p,"Missing progress reporter");
+    std::lock_guard lock(p->mutex);
+    require(!p->started&&!p->stopping,"Progress reporter already used");
+    p->tick();
+    p->heartbeat=std::thread([p]{
+        std::unique_lock lock(p->mutex);
+        while(!p->cv.wait_for(lock,std::chrono::seconds(1),[p]{return p->stopping;})) {
+            try {p->tick();}
+            catch(const std::exception& e){p->pending_warning=std::string("Progress heartbeat: ")+e.what();}
+        }
+    });
+    p->started=true;
+}
+void update(PnamTrainingProgress* p,const char* changes) {
+    require(p&&changes,"Missing progress update");
+    const auto delta=pnam::training_control::object(changes);
+    std::lock_guard lock(p->mutex);
+    require(p->started&&!p->stopping,"Inactive progress reporter");
+    // Match dict.update (replace nested objects; retain explicit null values).
+    p->data.update(delta);
+    p->tick();
+}
+const char* get(PnamTrainingProgress* p,const char* key) {
+    require(p,"Missing progress reporter");
+    std::lock_guard lock(p->mutex);
+    if(key&&!p->data.contains(key))return nullptr;
+    p->readback=(key?p->data.at(key):p->data).dump();
+    return p->readback.c_str();
+}
+const char* warning(PnamTrainingProgress* p) {
+    require(p,"Missing progress reporter");
+    std::lock_guard lock(p->mutex);
+    p->warning_buffer=std::move(p->pending_warning);
+    p->pending_warning.clear();
+    return p->warning_buffer.empty()?nullptr:p->warning_buffer.c_str();
+}
+void stop(PnamTrainingProgress* p,bool flush) {
+    require(p,"Missing progress reporter");
+    p->join();
+    if(flush&&p->started)p->persist(false);
+}
+} // namespace pnam::training_progress

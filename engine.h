@@ -811,8 +811,20 @@ PNAM_PUBLIC int pnam_training_batch_loop(PnamHostParametric* session, PnamHostCp
 
 PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* totals, int reset);
 
+// Single coordinator owns the handle; internal heartbeat is synchronized.
+// Returned UTF-8 strings are valid until the next corresponding read.
+typedef struct PnamTrainingProgress PnamTrainingProgress;
+PNAM_PUBLIC PnamTrainingProgress* pnam_training_progress_create_v1(const char* path,const char* initial,double origin);
+PNAM_PUBLIC void pnam_training_progress_destroy_v1(PnamTrainingProgress* p);
+PNAM_PUBLIC int pnam_training_progress_start_v1(PnamTrainingProgress* p);
+PNAM_PUBLIC int pnam_training_progress_update_v1(PnamTrainingProgress* p,const char* changes);
+PNAM_PUBLIC int pnam_training_progress_get_v1(PnamTrainingProgress* p,const char* key,const char** out);
+PNAM_PUBLIC int pnam_training_progress_warning_v1(PnamTrainingProgress* p,const char** out);
+PNAM_PUBLIC int pnam_training_progress_stop_v1(PnamTrainingProgress* p,int flush);
+
 #ifdef __cplusplus
 }
 #endif
+
 
 

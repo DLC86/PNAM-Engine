@@ -27,6 +27,7 @@
 #include "training_telemetry.h"
 #include "training_files.h"
 #include "training_control.h"
+#include "training_progress.h"
 #include "checkpoint_npz.h"
 #include "training_checkpoint.h"
 #include "ConditionerActivation.h"
@@ -5132,6 +5133,17 @@ PNAM_PUBLIC int pnam_training_file_late_v1(const char* directory,uint64_t epoch,
     return guard([&] {pnam::training_files::late_train(directory,epoch,side,value);return PNAM_OK;});
 }
 
+PNAM_PUBLIC PnamTrainingProgress* pnam_training_progress_create_v1(const char* path,const char* initial,double origin) {
+    PnamTrainingProgress* result=nullptr;
+    guard([&]{result=pnam::training_progress::create(path,initial,origin);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC void pnam_training_progress_destroy_v1(PnamTrainingProgress* p){pnam::training_progress::destroy(p);}
+PNAM_PUBLIC int pnam_training_progress_start_v1(PnamTrainingProgress* p){return guard([&]{pnam::training_progress::start(p);return PNAM_OK;});}
+PNAM_PUBLIC int pnam_training_progress_update_v1(PnamTrainingProgress* p,const char* changes){return guard([&]{pnam::training_progress::update(p,changes);return PNAM_OK;});}
+PNAM_PUBLIC int pnam_training_progress_get_v1(PnamTrainingProgress* p,const char* key,const char** out){return guard([&]{require(out,"Missing progress destination");*out=pnam::training_progress::get(p,key);return PNAM_OK;});}
+PNAM_PUBLIC int pnam_training_progress_warning_v1(PnamTrainingProgress* p,const char** out){return guard([&]{require(out,"Missing progress warning destination");*out=pnam::training_progress::warning(p);return PNAM_OK;});}
+PNAM_PUBLIC int pnam_training_progress_stop_v1(PnamTrainingProgress* p,int flush){return guard([&]{require(flush==0||flush==1,"Invalid progress flush flag");pnam::training_progress::stop(p,flush!=0);return PNAM_OK;});}
+
 PNAM_PUBLIC PnamTrainingControl* pnam_training_control_create_v1(const char* job,int static_members) {
     PnamTrainingControl* result=nullptr;
     guard([&] {require(static_members==0||static_members==1,"Invalid training member mode");result=pnam::training_control::create(job,static_members!=0);return PNAM_OK;});return result;
@@ -6122,4 +6134,3 @@ PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* p, double* totals
 #endif
 }
 } // extern "C"
-
