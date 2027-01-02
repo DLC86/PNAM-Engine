@@ -24,6 +24,7 @@
 #include "hyper_initialization.h"
 #include "training_state.h"
 #include "training_session.h"
+#include "training_telemetry.h"
 #include "checkpoint_npz.h"
 #include "training_checkpoint.h"
 #include "ConditionerActivation.h"
@@ -5077,6 +5078,40 @@ PNAM_PUBLIC int pnam_training_selection_v1(const PnamTrainingCandidateV1* items,
     return guard([&] {require(indices&&retained&&(append==0||append==1),"Invalid checkpoint selection destination");
         const auto result=pnam::training_session::selection(items,count,method,alpha,append!=0);
         std::copy(result.begin(),result.end(),indices);*retained=result.size();return PNAM_OK;});
+}
+
+struct PnamTrainingTelemetry : pnam::training_telemetry::Telemetry {using Telemetry::Telemetry;};
+PNAM_PUBLIC PnamTrainingTelemetry* pnam_training_telemetry_create_v1(uint64_t batches,double seconds,
+    const double* validations,size_t nv,const PnamTrainingHistoryRowV1* rows,size_t nr) {
+    PnamTrainingTelemetry* result=nullptr;
+    guard([&] {result=new PnamTrainingTelemetry(batches,seconds,validations,nv,rows,nr);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC void pnam_training_telemetry_destroy_v1(PnamTrainingTelemetry* t) {delete t;}
+PNAM_PUBLIC int pnam_training_telemetry_record_v1(PnamTrainingTelemetry* t,uint64_t count,double seconds) {
+    return guard([&] {require(t!=nullptr,"Missing telemetry");t->record(count,seconds);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_telemetry_validation_v1(PnamTrainingTelemetry* t,double seconds) {
+    return guard([&] {require(t!=nullptr,"Missing telemetry");t->record_validation(seconds);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_telemetry_timing_v1(const PnamTrainingTelemetry* t,uint64_t remaining,uint64_t passes,PnamTrainingTimingV1* out) {
+    return guard([&] {require(t&&out,"Missing timing destination");*out=t->timing(remaining,passes);return PNAM_OK;});
+}
+PNAM_PUBLIC size_t pnam_training_telemetry_validation_count_v1(const PnamTrainingTelemetry* t) {return t?t->validation.size():0;}
+PNAM_PUBLIC int pnam_training_telemetry_validations_v1(const PnamTrainingTelemetry* t,double* out,size_t n) {
+    return guard([&] {require(t&&n==t->validation.size()&&(!n||out),"Invalid validation destination");if(n)std::copy(t->validation.begin(),t->validation.end(),out);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_telemetry_append_v1(PnamTrainingTelemetry* t,uint64_t epoch,double full,double lite,double tf,double tl) {
+    return guard([&] {require(t!=nullptr,"Missing telemetry");t->append(epoch,full,lite,tf,tl);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_telemetry_late_v1(PnamTrainingTelemetry* t,int side,uint64_t epoch,double value,int* changed) {
+    return guard([&] {require(t&&changed,"Missing telemetry destination");*changed=int(t->late(side,epoch,value));return PNAM_OK;});
+}
+PNAM_PUBLIC size_t pnam_training_telemetry_history_count_v1(const PnamTrainingTelemetry* t) {return t?t->history.size():0;}
+PNAM_PUBLIC int pnam_training_telemetry_history_v1(const PnamTrainingTelemetry* t,PnamTrainingHistoryRowV1* out,size_t n,double* best_train) {
+    return guard([&] {require(t&&best_train&&n==t->history.size()&&(!n||out),"Invalid history destination");if(n)std::copy(t->history.begin(),t->history.end(),out);*best_train=t->best();return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_telemetry_due_v1(uint64_t every,uint64_t epoch,uint64_t last,int method,int* due) {
+    return guard([&] {require(due,"Missing evaluation cadence destination");*due=int(pnam::training_telemetry::due(every,epoch,last,method));return PNAM_OK;});
 }
 
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,

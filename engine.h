@@ -662,6 +662,28 @@ PNAM_PUBLIC int pnam_training_session_commit_v1(PnamTrainingSession* session,uin
  * append=0 returns the selected index. Output capacity must be >= count. */
 typedef struct PnamTrainingCandidateV1 {uint64_t epoch;double validation,train;} PnamTrainingCandidateV1;
 PNAM_PUBLIC int pnam_training_selection_v1(const PnamTrainingCandidateV1* items,size_t count,int method,double alpha,int append,size_t* indices,size_t* retained);
+/* Native telemetry: batch durations are passed per completed block, not per
+ * iteration; restored history rows retain an opaque source index for legacy
+ * JSON fields. NaN marks missing Train ESR and timing values. */
+typedef struct PnamTrainingTelemetry PnamTrainingTelemetry;
+typedef struct PnamTrainingHistoryRowV1 {
+    uint64_t epoch,source_index;
+    double full,lite,mean,train_full,train_lite;
+} PnamTrainingHistoryRowV1;
+typedef struct PnamTrainingTimingV1 {uint64_t batches;double seconds,rate,eta;} PnamTrainingTimingV1;
+PNAM_PUBLIC PnamTrainingTelemetry* pnam_training_telemetry_create_v1(uint64_t batches,double seconds,
+    const double* validations,size_t validation_count,const PnamTrainingHistoryRowV1* rows,size_t row_count);
+PNAM_PUBLIC void pnam_training_telemetry_destroy_v1(PnamTrainingTelemetry* t);
+PNAM_PUBLIC int pnam_training_telemetry_record_v1(PnamTrainingTelemetry* t,uint64_t count,double seconds);
+PNAM_PUBLIC int pnam_training_telemetry_validation_v1(PnamTrainingTelemetry* t,double seconds);
+PNAM_PUBLIC int pnam_training_telemetry_timing_v1(const PnamTrainingTelemetry* t,uint64_t remaining,uint64_t passes,PnamTrainingTimingV1* out);
+PNAM_PUBLIC size_t pnam_training_telemetry_validation_count_v1(const PnamTrainingTelemetry* t);
+PNAM_PUBLIC int pnam_training_telemetry_validations_v1(const PnamTrainingTelemetry* t,double* out,size_t count);
+PNAM_PUBLIC int pnam_training_telemetry_append_v1(PnamTrainingTelemetry* t,uint64_t epoch,double full,double lite,double tf,double tl);
+PNAM_PUBLIC int pnam_training_telemetry_late_v1(PnamTrainingTelemetry* t,int side,uint64_t epoch,double value,int* changed);
+PNAM_PUBLIC size_t pnam_training_telemetry_history_count_v1(const PnamTrainingTelemetry* t);
+PNAM_PUBLIC int pnam_training_telemetry_history_v1(const PnamTrainingTelemetry* t,PnamTrainingHistoryRowV1* out,size_t count,double* best_train);
+PNAM_PUBLIC int pnam_training_telemetry_due_v1(uint64_t every,uint64_t epoch,uint64_t last,int method,int* due);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise
