@@ -75,6 +75,31 @@ int main() {
                 if(!close(grads[i],(plus-minus)/(2*step),code,i)) return 7;
             }
         }
+        // Validation prediction must preserve scalar arithmetic and not
+        // replace the outstanding training forward/backward cache.
+        const float matrix[]{.25f,-.5f,-.7f,.8f,1.f,0.f};
+        std::array<float,6> hyper{}, hyper_ref{}, full{}, full_ref{};
+        std::array<float,3> lite{}, lite_ref{};
+        std::vector<float> after(p.size());
+        for(int eigen=0;eigen<2;++eigen) {
+            if(eigen && pnam_hyper_enable_eigen(h.get())!=PNAM_OK) return 8;
+            for(size_t row=0;row<3;++row)
+                if(pnam_hyper_forward(h.get(),p.data(),matrix+2*row,hyper_ref.data()+2*row)!=PNAM_OK) return 9;
+            if(pnam_hyper_forward(h.get(),p.data(),controls,wf)!=PNAM_OK ||
+               pnam_hyper_backward(h.get(),df,grads.data())!=PNAM_OK ||
+               pnam_hyper_predict_rows_v1(h.get(),p.data(),p.size(),matrix,3,2,hyper.data(),hyper.size())!=PNAM_OK ||
+               hyper!=hyper_ref || pnam_hyper_backward(h.get(),df,after.data())!=PNAM_OK || after!=grads) return 10;
+            if(pnam_hyper_predict_rows_v1(h.get(),p.data(),p.size(),matrix,3,1,hyper.data(),hyper.size())!=PNAM_ERR_INVALID ||
+               pnam_hyper_predict_rows_v1(h.get(),p.data(),p.size(),matrix,3,2,hyper.data(),hyper.size()-1)!=PNAM_ERR_INVALID) return 11;
+        }
+        for(size_t row=0;row<3;++row)
+            if(pnam_film_forward(f.get(),p.data(),matrix+2*row,lite_ref.data()+row,full_ref.data()+2*row)!=PNAM_OK) return 12;
+        if(pnam_film_forward(f.get(),p.data(),controls,wl,wf)!=PNAM_OK ||
+           pnam_film_backward(f.get(),dl,df,grads.data())!=PNAM_OK ||
+           pnam_film_predict_rows_v1(f.get(),p.data(),p.size(),matrix,3,2,lite.data(),lite.size(),full.data(),full.size())!=PNAM_OK ||
+           full!=full_ref || lite!=lite_ref || pnam_film_backward(f.get(),dl,df,after.data())!=PNAM_OK || after!=grads) return 13;
+        if(pnam_film_predict_rows_v1(f.get(),p.data(),p.size()-1,matrix,3,2,lite.data(),lite.size(),full.data(),full.size())!=PNAM_ERR_INVALID ||
+           pnam_film_predict_rows_v1(f.get(),p.data(),p.size(),matrix,3,2,lite.data(),lite.size()-1,full.data(),full.size())!=PNAM_ERR_INVALID) return 14;
     }
     return 0;
 }

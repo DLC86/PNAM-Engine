@@ -384,6 +384,12 @@ PNAM_PUBLIC int pnam_hyper_forward(PnamHyper* h, const float* params,
                                    const float* controls, float* weights);
 PNAM_PUBLIC int pnam_hyper_forward_batch(PnamHyper* h, const float* params,
                                          const float* controls, int batch, float* weights);
+// Evaluation-only prediction of an ordered row-major controls matrix. The
+// caller owns all buffers; sizes are element counts, not bytes. No training
+// tape is replaced, and scratch storage is bounded to one conditioner row.
+// The caller must not update parameters or use the session concurrently.
+PNAM_PUBLIC int pnam_hyper_predict_rows_v1(PnamHyper* h,const float* params,size_t param_count,
+    const float* controls,size_t rows,size_t control_width,float* weights,size_t weight_count);
 // Gradient of the weights (count, or batch*count summed over rows) ->
 // gradient of params (param_count). After the matching forward.
 PNAM_PUBLIC int pnam_hyper_backward(PnamHyper* h, const float* grad_weights, float* grad_params);
@@ -406,6 +412,11 @@ PNAM_PUBLIC int pnam_film_forward(PnamFilm* f, const float* params, const float*
                                   float* lite_weights /*nullable*/, float* full_weights /*nullable*/);
 PNAM_PUBLIC int pnam_film_forward_batch(PnamFilm* f, const float* params, const float* controls,
                                         int batch, float* lite_weights, float* full_weights);
+// Same evaluation-only contract as HyperA2. Both output matrices are
+// row-major and use the exact scalar FiLM modulation/gather path.
+PNAM_PUBLIC int pnam_film_predict_rows_v1(PnamFilm* f,const float* params,size_t param_count,
+    const float* controls,size_t rows,size_t control_width,float* lite,size_t lite_count,
+    float* full,size_t full_count);
 // Either gradient may be NULL (single-flavor training).
 PNAM_PUBLIC int pnam_film_backward(PnamFilm* f, const float* grad_lite, const float* grad_full,
                                    float* grad_params);

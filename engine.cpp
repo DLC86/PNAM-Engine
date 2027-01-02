@@ -955,6 +955,25 @@ PNAM_PUBLIC int pnam_hyper_forward(PnamHyper* h, const float* params,
                                    const float* controls, float* weights) {
     return pnam_hyper_forward_batch(h, params, controls, 1, weights);
 }
+// Evaluation uses the same scalar forwardRow as training, but never changes
+// lastParams or rows (a snapshot may also carry a pending backward tape).
+PNAM_PUBLIC int pnam_hyper_predict_rows_v1(PnamHyper* h,const float* params,size_t param_count,
+    const float* controls,size_t rows,size_t control_width,float* weights,size_t weight_count) {
+    return guard([&] {
+        require(h && params && param_count == h->paramCount() && rows && weights,
+                "hyper prediction: invalid parameters or rows");
+        require(control_width == size_t(h->mlp.inputCount()) &&
+                (!control_width || (controls && rows <= SIZE_MAX/control_width)),
+                "hyper prediction: invalid control width");
+        require(h->count > 0 && rows <= SIZE_MAX/size_t(h->count) &&
+                weight_count == rows*size_t(h->count), "hyper prediction: invalid output size");
+        PnamHyper::Row scratch;
+        for(size_t i=0;i<rows;++i)
+            h->forwardRow(params,control_width ? controls+i*control_width : nullptr,
+                          scratch,weights+i*size_t(h->count));
+        return PNAM_OK;
+    });
+}
 PNAM_PUBLIC int pnam_hyper_backward_batch(PnamHyper* h, const float* grad_weights, int batch,
                                           float* grad_params) {
     return guard([&]() -> int {
@@ -1034,6 +1053,25 @@ PNAM_PUBLIC int pnam_film_forward_batch(PnamFilm* f, const float* params, const 
 PNAM_PUBLIC int pnam_film_forward(PnamFilm* f, const float* params, const float* controls,
                                   float* lite_weights, float* full_weights) {
     return pnam_film_forward_batch(f, params, controls, 1, lite_weights, full_weights);
+}
+PNAM_PUBLIC int pnam_film_predict_rows_v1(PnamFilm* f,const float* params,size_t param_count,
+    const float* controls,size_t rows,size_t control_width,float* lite,size_t lite_count,
+    float* full,size_t full_count) {
+    return guard([&] {
+        require(f && params && param_count == f->paramCount() && rows && controls && full,
+                "film prediction: invalid parameters or rows");
+        require(control_width && control_width == size_t(f->mlp.inputCount()) &&
+                rows <= SIZE_MAX/control_width, "film prediction: invalid control width");
+        require(f->fullCount > 0 && rows <= SIZE_MAX/size_t(f->fullCount) &&
+                full_count == rows*size_t(f->fullCount), "film prediction: invalid Full output size");
+        require(f->liteCount >= 0 && (!f->liteCount || (lite && rows <= SIZE_MAX/size_t(f->liteCount))) &&
+                lite_count == rows*size_t(f->liteCount), "film prediction: invalid Lite output size");
+        PnamFilm::Row scratch;
+        for(size_t i=0;i<rows;++i)
+            f->forwardRow(params,controls+i*control_width,scratch,
+                          f->liteCount ? lite+i*size_t(f->liteCount) : nullptr,full+i*size_t(f->fullCount));
+        return PNAM_OK;
+    });
 }
 PNAM_PUBLIC int pnam_film_backward_batch(PnamFilm* f, const float* grad_lite,
                                          const float* grad_full, int batch, float* grad_params) {
