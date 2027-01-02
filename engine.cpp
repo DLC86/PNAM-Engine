@@ -23,6 +23,7 @@
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
+#include "checkpoint_npz.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -4988,6 +4989,34 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* p,
 #endif
 }
 // Native-owned training storage shared as non-owning views by the app.
+struct PnamCheckpointReader {
+    pnam::checkpoint::Reader impl;
+    explicit PnamCheckpointReader(const char* path):impl(path){}
+};
+PNAM_PUBLIC int pnam_checkpoint_write_v1(const char* path,const PnamCheckpointEntryV1* entries,size_t count) {
+    return guard([&] {pnam::checkpoint::write_archive(path,entries,count);return PNAM_OK;});
+}
+PNAM_PUBLIC PnamCheckpointReader* pnam_checkpoint_open_v1(const char* path) {
+    PnamCheckpointReader* result=nullptr;
+    guard([&] {result=new PnamCheckpointReader(path);return PNAM_OK;});
+    return result;
+}
+PNAM_PUBLIC void pnam_checkpoint_close_v1(PnamCheckpointReader* reader) {delete reader;}
+PNAM_PUBLIC size_t pnam_checkpoint_count_v1(const PnamCheckpointReader* reader) {
+    return reader?reader->impl.count():0;
+}
+PNAM_PUBLIC int pnam_checkpoint_info_v1(const PnamCheckpointReader* reader,size_t index,PnamCheckpointEntryV1* entry) {
+    return guard([&] {
+        require(reader&&entry,"Missing checkpoint reader or entry");
+        const auto& m=reader->impl.entry(index);
+        *entry={m.name.c_str(),m.dtype.c_str(),m.shape.data(),m.shape.size(),int(m.fortran),nullptr,size_t(m.size)};
+        return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_checkpoint_read_v1(PnamCheckpointReader* reader,size_t index,void* data,size_t bytes) {
+    return guard([&] {require(reader,"Missing checkpoint reader");reader->impl.read_field(index,data,bytes);return PNAM_OK;});
+}
+
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,
     uint64_t epoch,uint64_t first_update,uint64_t epochs,uint64_t steps,double warmup,
     double* out,size_t count) {

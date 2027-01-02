@@ -589,6 +589,28 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* session,
     size_t first_step, size_t captures, uint32_t windows, uint32_t stride,
     double seconds, double audio_rate, double hyper_rate, double decay, double clip,
     int adamw, size_t* completed);
+/* Native NumPy-compatible checkpoint archive (ZIP STORE + NPY).
+ * Exact dtype/shape/order and byte contents; no pickle and no compression.
+ * The writer writes to the given path: use a sibling temporary path followed
+ * by an atomic replacement of the durable checkpoint. ZIP32 (<4 GiB).
+ * On read, entry metadata remains valid until close; data is copied with CRC
+ * verification by read. One reader per thread. UTF-8 filesystem paths. */
+typedef struct PnamCheckpointEntryV1 {
+    const char* name;
+    const char* dtype;
+    const uint64_t* shape;
+    size_t ndim;
+    int fortran_order;
+    const void* data;
+    size_t data_bytes;
+} PnamCheckpointEntryV1;
+typedef struct PnamCheckpointReader PnamCheckpointReader;
+PNAM_PUBLIC int pnam_checkpoint_write_v1(const char* path,const PnamCheckpointEntryV1* entries,size_t count);
+PNAM_PUBLIC PnamCheckpointReader* pnam_checkpoint_open_v1(const char* path);
+PNAM_PUBLIC void pnam_checkpoint_close_v1(PnamCheckpointReader* reader);
+PNAM_PUBLIC size_t pnam_checkpoint_count_v1(const PnamCheckpointReader* reader);
+PNAM_PUBLIC int pnam_checkpoint_info_v1(const PnamCheckpointReader* reader,size_t index,PnamCheckpointEntryV1* entry);
+PNAM_PUBLIC int pnam_checkpoint_read_v1(PnamCheckpointReader* reader,size_t index,void* data,size_t bytes);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise
