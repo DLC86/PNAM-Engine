@@ -87,5 +87,23 @@ int main(){
     const double sample=-3276./32768.;
     if(pnam_training_pre_blip_noise_v1(target_path.c_str(),48000,&noise_power)||
         std::abs(noise_power-sample*sample)>1e-16)return 22;
+    const float* vx[]{x,y,y};const float* vy[]{x,y,y};
+    const size_t vl[]{10,10,10};const uint8_t excluded[]{0,1,0};
+    auto* plan=pnam_validation_create_v1(vx,vy,vl,excluded,3,2,3);
+    if(!plan)return 23;
+    struct ClosePlan{PnamValidationPlan* p;~ClosePlan(){pnam_validation_destroy_v1(p);}} close_plan{plan};
+    size_t nr=0,nw=0,first=0,count=0;
+    if(pnam_validation_counts_v1(plan,&nr,&nw)||nr!=2||nw!=6)return 24;
+    if(pnam_validation_group_v1(plan,10,1,&first,&count)||first!=0||count!=3)return 25;
+    size_t rr[3],pos[3],sizes[3];
+    if(pnam_validation_windows_v1(plan,first,count,rr,pos,sizes)||sizes[2]!=2||pos[2]!=6)return 26;
+    double errors[6]{1,2,3,4,5,6};
+    if(pnam_validation_submit_v1(plan,0,errors,3)||pnam_validation_submit_v1(plan,3,errors,3))return 27;
+    double scores[4];size_t copied=0;
+    if(pnam_validation_scores_v1(plan,0,2,scores,&copied)||copied!=2)return 28;
+    double mean[2];
+    if(pnam_validation_mean_v1(plan,mean)||mean[0]!=(scores[0]+scores[2])/2.)return 29;
+    double sse=0.;
+    if(pnam_validation_sse_v1(x,y,10,0,&sse)||std::abs(sse-.5)>1e-14)return 30;
     return 0;
 }

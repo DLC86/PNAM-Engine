@@ -23,6 +23,7 @@
 #include "export_finalization.h"
 #include "export_weight_compaction.h"
 #include "training_dataset.h"
+#include "training_validation.h"
 #include "training_audio.h"
 #include "static_initialization.h"
 #include "hyper_initialization.h"
@@ -371,6 +372,47 @@ PNAM_PUBLIC int pnam_training_loss_scales_v1(const float* target,size_t count,co
 }
 PNAM_PUBLIC int pnam_training_esr_reduce_v1(const double* pairs,size_t count,double denominator,double* out){
     return guard([&]{pnam::training_dataset::esr_reduce(pairs,count,denominator,out);return PNAM_OK;});
+}
+struct PnamValidationPlan : pnam::training_validation::Plan {using Plan::Plan;};
+PNAM_PUBLIC PnamValidationPlan* pnam_validation_create_v1(const float* const* inputs,const float* const* targets,
+    const size_t* lengths,const uint8_t* exclude,size_t count,size_t context,size_t frames){
+    PnamValidationPlan* result=nullptr;
+    guard([&]{result=new PnamValidationPlan(inputs,targets,lengths,exclude,count,context,frames);return PNAM_OK;});
+    return result;
+}
+PNAM_PUBLIC void pnam_validation_destroy_v1(PnamValidationPlan* p){delete p;}
+PNAM_PUBLIC int pnam_validation_counts_v1(PnamValidationPlan* p,size_t* rows,size_t* windows){
+    return guard([&]{require(p&&rows&&windows,"Missing validation counts");*rows=p->rows.size();*windows=p->total;return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_row_v1(PnamValidationPlan* p,size_t row,size_t* source,size_t* first,size_t* count){
+    return guard([&]{require(p&&row<p->rows.size()&&source&&first&&count,"Invalid validation row");
+        const auto& r=p->rows[row];*source=r.source;*first=r.first;*count=r.count;return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_group_v1(PnamValidationPlan* p,size_t limit,int per_capture,size_t* first,size_t* count){
+    return guard([&]{require(p&&first&&count&&(per_capture==0||per_capture==1),"Invalid validation group");
+        *first=p->cursor;*count=p->group(limit,per_capture!=0);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_windows_v1(PnamValidationPlan* p,size_t first,size_t count,
+    size_t* rows,size_t* offsets,size_t* frames){
+    return guard([&]{require(p&&rows&&offsets&&frames&&first<=p->total&&count<=p->total-first,"Invalid validation windows");
+        for(size_t i=0;i<count;++i){const auto w=p->window(first+i);rows[i]=w.row;offsets[i]=w.start;frames[i]=w.frames;}
+        return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_submit_v1(PnamValidationPlan* p,size_t first,const double* errors,size_t count){
+    return guard([&]{require(p!=nullptr,"Missing validation plan");p->submit(first,errors,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_scores_v1(PnamValidationPlan* p,size_t first,size_t capacity,double* scores,size_t* copied){
+    return guard([&]{require(p&&copied&&first<=p->completed&&(capacity==0||scores),"Invalid validation score view");
+        *copied=std::min(capacity,p->completed-first);
+        for(size_t i=0;i<*copied;++i){scores[2*i]=p->scores[first+i][0];scores[2*i+1]=p->scores[first+i][1];}
+        return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_mean_v1(PnamValidationPlan* p,double* out){
+    return guard([&]{require(p!=nullptr,"Missing validation plan");p->mean(out);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_validation_sse_v1(const float* prediction,const float* target,size_t count,int wide,double* out){
+    return guard([&]{require(out&&(wide==0||wide==1),"Invalid validation SSE arguments");
+        *out=pnam::training_validation::squared_error(prediction,target,count,wide!=0);return PNAM_OK;});
 }
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db) {
@@ -1295,7 +1337,27 @@ struct PNAM_HIDDEN PnamCpuPool {
             std::unique_ptr<PnamA2Kernel, decltype(&a2_destroy)> kernel;
         };
         std::vector<Entry> kernels;
+        std::vector<Entry> validationKernels;
+        size_t validationFrameSize=0;
+        int validationTail=0;
         void PinThread() {}
+        PnamA2Kernel* validationKernel(int channels,int frames,float scale,int activation,size_t normal){
+            if(validationFrameSize!=normal){
+                validationKernels.clear();validationFrameSize=normal;validationTail=0;
+            }
+            if(size_t(frames)!=normal&&validationTail!=frames){
+                validationKernels.erase(std::remove_if(validationKernels.begin(),validationKernels.end(),
+                    [&](const Entry& e){return size_t(e.frames)!=normal;}),validationKernels.end());
+                validationTail=frames;
+            }
+            for(auto& e:validationKernels)if(e.channels==channels&&e.frames==frames&&e.scale==scale&&e.activation==activation)
+                return e.kernel.get();
+            std::unique_ptr<PnamA2Kernel,decltype(&a2_destroy)> kernel(
+                pnam_a2_create_ex(channels,frames,scale,activation,0,0),a2_destroy);
+            if(!kernel)return nullptr;
+            validationKernels.push_back({channels,frames,activation,scale,std::move(kernel)});
+            return validationKernels.back().kernel.get();
+        }
         PnamA2Kernel* mseKernel(int channels, int frames, float scale, int activation) {
             for (auto& entry : kernels)
                 if (entry.channels == channels && entry.frames == frames &&
@@ -1480,6 +1542,49 @@ PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* p, const int* channels, const int
 #endif
 }
 
+PNAM_PUBLIC int pnam_cpu_pool_validation_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t first,size_t count,const float* const* lite,const float* const* full,
+    const int* channels,const float* scales,int activation,int active_mask,double* errors){
+#ifndef PNAM_CPUGRAD_NO_GRAPH
+    return guard([&]{
+        require(pool&&plan&&channels&&scales&&errors&&count&&first==plan->cursor&&count<=plan->total-first&&
+                plan->context==PNAM_RECEPTIVE_FIELD&&active_mask>0&&active_mask<=3&&
+                (!(active_mask&1)||lite)&&(!(active_mask&2)||full)&&
+                (activation==PNAM_ACT_LEAKY_RELU||activation==PNAM_ACT_FAST_TANH),
+                "Invalid native CPU validation block");
+        std::atomic<size_t> next{0};std::atomic<bool> failed{false};
+        pool->pool->Run([&](PnamCpuPool::Worker& worker,size_t){
+            std::vector<float> prediction;
+            for(;;){
+                const size_t i=next.fetch_add(1,std::memory_order_relaxed);
+                if(i>=count||failed.load(std::memory_order_relaxed))break;
+                try{
+                    const auto w=plan->window(first+i);
+                    const auto& row=plan->rows[w.row];
+                    require(w.frames<=size_t(INT32_MAX),"Validation window too long");
+                    prediction.resize(w.frames);
+                    for(int side=0;side<2;++side)if(active_mask&(1<<side)){
+                        const auto* weights=(side?full:lite)[w.row];
+                        require(weights,"Missing validation weights");
+                        auto* k=worker.validationKernel(channels[side],int(w.frames),scales[side],activation,plan->frames);
+                        if(!k||a2_forward(k,weights,row.input+w.start,prediction.data())!=PNAM_OK)
+                            throw std::runtime_error("Native CPU validation forward failed");
+                        errors[2*i+side]=pnam::training_validation::squared_error(
+                            prediction.data(),row.target+w.start,w.frames,false);
+                    }
+                    if(active_mask!=3)errors[2*i+(active_mask==1?1:0)]=errors[2*i+(active_mask==1?0:1)];
+                }catch(...){failed.store(true,std::memory_order_relaxed);}
+            }
+        });
+        if(failed.load())return fail("Native CPU validation forward failed");
+        return PNAM_OK;
+    });
+#else
+    (void)pool;(void)plan;(void)first;(void)count;(void)lite;(void)full;(void)channels;(void)scales;
+    (void)activation;(void)active_mask;(void)errors;
+    return fail("built without the cpugrad graph");
+#endif
+}
 PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* p, const float* predictions,
         const float* targets, const float* coefficients, size_t count, size_t frames,
         PnamSpectral* const* spectral, int spectral_convergence, float* gradients) {

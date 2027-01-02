@@ -165,6 +165,23 @@ PNAM_PUBLIC int pnam_training_loss_scales_v1(const float* target,size_t count,co
 /* Interleaved Lite/Full error pairs; divide ordered sums by capture
  * power, or by capture count when aggregating a split. */
 PNAM_PUBLIC int pnam_training_esr_reduce_v1(const double* pairs,size_t count,double denominator,double* out);
+/* Ordered validation split plan. Borrowed x/y arrays must remain valid
+ * until destroy. Row indices are compacted; source identifies the original
+ * capture. Results are submitted only at the current cursor. */
+typedef struct PnamValidationPlan PnamValidationPlan;
+PNAM_PUBLIC PnamValidationPlan* pnam_validation_create_v1(const float* const* inputs,const float* const* targets,
+    const size_t* lengths,const uint8_t* exclude,size_t count,size_t context,size_t frames);
+PNAM_PUBLIC void pnam_validation_destroy_v1(PnamValidationPlan* plan);
+PNAM_PUBLIC int pnam_validation_counts_v1(PnamValidationPlan* plan,size_t* rows,size_t* windows);
+PNAM_PUBLIC int pnam_validation_row_v1(PnamValidationPlan* plan,size_t row,size_t* source,size_t* first,size_t* count);
+PNAM_PUBLIC int pnam_validation_group_v1(PnamValidationPlan* plan,size_t limit,int per_capture,size_t* first,size_t* count);
+PNAM_PUBLIC int pnam_validation_windows_v1(PnamValidationPlan* plan,size_t first,size_t count,
+    size_t* rows,size_t* offsets,size_t* frames);
+PNAM_PUBLIC int pnam_validation_submit_v1(PnamValidationPlan* plan,size_t first,const double* errors,size_t count);
+PNAM_PUBLIC int pnam_validation_scores_v1(PnamValidationPlan* plan,size_t first,size_t capacity,
+    double* scores,size_t* copied);
+PNAM_PUBLIC int pnam_validation_mean_v1(PnamValidationPlan* plan,double* out);
+PNAM_PUBLIC int pnam_validation_sse_v1(const float* prediction,const float* target,size_t count,int wide,double* out);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);
@@ -219,6 +236,12 @@ PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* pool, const int* channels, const 
     const float* const* targets, float* const* outputs, size_t count, double multiplier);
 /* Full CPU waveform/MRSTFT gradient for a batch. Spectral states are owned
  * by the native spectral cache and must be distinct for each window. */
+/* Native cached-graph evaluation of a plan block, no IR tail. Weight
+ * pointer tables index compacted rows, one shared vector per active side.
+ * Output contains Lite/Full pairs in plan order; inactive sides mirror. */
+PNAM_PUBLIC int pnam_cpu_pool_validation_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t first,size_t count,const float* const* lite,const float* const* full,
+    const int* channels,const float* scales,int activation,int active_mask,double* errors);
 PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* pool, const float* predictions,
     const float* targets, const float* coefficients, size_t count, size_t frames,
     PnamSpectral* const* spectral, int spectral_convergence, float* gradients);
