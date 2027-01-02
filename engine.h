@@ -721,6 +721,21 @@ PNAM_PUBLIC int pnam_training_validate_weights_v1(const float* weights,size_t co
 PNAM_PUBLIC int pnam_training_validate_adam_v1(const float* weights,const float* first,
     const float* second,size_t count);
 PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,size_t count,double rate);
+// Live model weights are borrowed; the caller must keep them alive and stable.
+// Mode: 0 off, 1 EMA, 2 SWA. Slots: 0 first moment, 1 second moment, 2 average.
+// Moment slots are zero-initialized; average slots appear only after seeding/restore.
+// All returned pointers remain valid until destroy; serialize accesses with training.
+// The clock pointer is writable by native step EMA only.
+typedef struct PnamTrainingBuffers PnamTrainingBuffers;
+PNAM_PUBLIC PnamTrainingBuffers* pnam_training_buffers_create_v1(const float* const* weights,
+    const size_t* sizes,size_t count,int mode,uint64_t epochs,int step_ema);
+PNAM_PUBLIC void pnam_training_buffers_destroy_v1(PnamTrainingBuffers* buffers);
+PNAM_PUBLIC int pnam_training_buffers_slot_v1(PnamTrainingBuffers* buffers,size_t index,int kind,float** out);
+PNAM_PUBLIC int pnam_training_buffers_info_v1(PnamTrainingBuffers* buffers,size_t** clock,uint64_t* start,int* initialized);
+PNAM_PUBLIC int pnam_training_buffers_restore_v1(PnamTrainingBuffers* buffers,uint64_t count,uint64_t limit);
+PNAM_PUBLIC int pnam_training_buffers_initialize_step_v1(PnamTrainingBuffers* buffers);
+PNAM_PUBLIC int pnam_training_buffers_update_v1(PnamTrainingBuffers* buffers,uint64_t epoch);
+
 /* C++ allocation for shared parameters and moments. Caller must retain an
  * owner for the lifetime of every non-owning view, then destroy exactly once. */
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count);

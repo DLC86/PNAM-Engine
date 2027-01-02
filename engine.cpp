@@ -23,6 +23,7 @@
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
+#include "training_buffers.h"
 #include "training_session.h"
 #include "training_telemetry.h"
 #include "training_files.h"
@@ -5178,6 +5179,32 @@ PNAM_PUBLIC int pnam_training_validate_adam_v1(const float* weights,const float*
 }
 PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,size_t count,double rate) {
     return guard([&] {pnam::training_state::average(average,weights,count,rate);return PNAM_OK;});
+}
+
+
+struct PnamTrainingBuffers : pnam::training_buffers::Buffers {
+    using Buffers::Buffers;
+};
+PNAM_PUBLIC PnamTrainingBuffers* pnam_training_buffers_create_v1(const float* const* weights,const size_t* sizes,size_t count,int mode,uint64_t epochs,int step_ema) {
+    PnamTrainingBuffers* result=nullptr;
+    guard([&]{require(step_ema==0||step_ema==1,"Invalid step EMA flag");
+        result=new PnamTrainingBuffers(weights,sizes,count,mode,epochs,step_ema!=0);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC void pnam_training_buffers_destroy_v1(PnamTrainingBuffers* b){delete b;}
+PNAM_PUBLIC int pnam_training_buffers_slot_v1(PnamTrainingBuffers* b,size_t index,int kind,float** out) {
+    return guard([&]{require(b&&out,"Missing training buffer slot");*out=b->slot(index,kind);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_buffers_info_v1(PnamTrainingBuffers* b,size_t** clock,uint64_t* start,int* initialized) {
+    return guard([&]{require(b&&clock&&start&&initialized,"Missing training buffer info");*clock=&b->count;*start=b->start;*initialized=int(b->initialized);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_buffers_restore_v1(PnamTrainingBuffers* b,uint64_t count,uint64_t limit) {
+    return guard([&]{require(b!=nullptr,"Missing training buffers");b->restore(count,limit);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_buffers_initialize_step_v1(PnamTrainingBuffers* b) {
+    return guard([&]{require(b!=nullptr,"Missing training buffers");b->initialize_step();return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_buffers_update_v1(PnamTrainingBuffers* b,uint64_t epoch) {
+    return guard([&]{require(b!=nullptr,"Missing training buffers");b->update(epoch);return PNAM_OK;});
 }
 
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count) {
