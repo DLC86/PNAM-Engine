@@ -24,6 +24,7 @@
 #include "hyper_initialization.h"
 #include "training_state.h"
 #include "checkpoint_npz.h"
+#include "training_checkpoint.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -5015,6 +5016,38 @@ PNAM_PUBLIC int pnam_checkpoint_info_v1(const PnamCheckpointReader* reader,size_
 }
 PNAM_PUBLIC int pnam_checkpoint_read_v1(PnamCheckpointReader* reader,size_t index,void* data,size_t bytes) {
     return guard([&] {require(reader,"Missing checkpoint reader");reader->impl.read_field(index,data,bytes);return PNAM_OK;});
+}
+
+PNAM_PUBLIC int pnam_checkpoint_write_atomic_v1(const char* path,const PnamCheckpointEntryV1* entries,size_t count) {
+    return guard([&] {pnam::checkpoint::write_atomic(path,entries,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_checkpoint_replace_field_v1(const char* path,const PnamCheckpointEntryV1* entry) {
+    return guard([&] {require(entry,"Missing replacement checkpoint field");pnam::checkpoint::replace_field(path,*entry);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_checkpoint_write_v1(const char* path,
+    const PnamTrainingCheckpointClocksV1* clocks,const PnamTrainingCheckpointBlockV1* blocks,
+    size_t count,const PnamCheckpointEntryV1* metadata,size_t metadata_count,int initial) {
+    return guard([&] {
+        require(clocks&&(initial==0||initial==1),"Invalid training checkpoint clocks");
+        pnam::checkpoint::write_training(path,*clocks,blocks,count,metadata,metadata_count,initial!=0);return PNAM_OK;
+    });
+}
+PNAM_PUBLIC int pnam_training_checkpoint_clocks_v1(PnamCheckpointReader* reader,PnamTrainingCheckpointClocksV1* clocks) {
+    return guard([&] {require(reader&&clocks,"Missing checkpoint clocks destination");
+        *clocks=pnam::checkpoint::read_clocks(reader->impl);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_checkpoint_restore_v1(PnamCheckpointReader* reader,
+    const PnamTrainingCheckpointBlockV1* blocks,size_t count) {
+    return guard([&] {require(reader,"Missing checkpoint reader");
+        pnam::checkpoint::restore_training(reader->impl,blocks,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_checkpoint_inactive_v1(PnamCheckpointReader* reader,uint64_t step,int64_t* clocks,size_t count) {
+    return guard([&] {require(reader,"Missing checkpoint reader");
+        pnam::checkpoint::inactive(reader->impl,step,clocks,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_checkpoint_guard_v1(PnamCheckpointReader* reader,double* typical,uint64_t* seen,size_t count) {
+    return guard([&] {require(reader,"Missing checkpoint reader");
+        pnam::checkpoint::guard_state(reader->impl,typical,seen,count);return PNAM_OK;});
 }
 
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,

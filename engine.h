@@ -611,6 +611,39 @@ PNAM_PUBLIC void pnam_checkpoint_close_v1(PnamCheckpointReader* reader);
 PNAM_PUBLIC size_t pnam_checkpoint_count_v1(const PnamCheckpointReader* reader);
 PNAM_PUBLIC int pnam_checkpoint_info_v1(const PnamCheckpointReader* reader,size_t index,PnamCheckpointEntryV1* entry);
 PNAM_PUBLIC int pnam_checkpoint_read_v1(PnamCheckpointReader* reader,size_t index,void* data,size_t bytes);
+/* Atomic checkpoint transactions and typed training state. The original
+ * archive ABI remains available for legacy clients. Atomic writes replace only
+ * after successful close; update preserves every other field byte-for-byte. */
+PNAM_PUBLIC int pnam_checkpoint_write_atomic_v1(const char* path,const PnamCheckpointEntryV1* entries,size_t count);
+PNAM_PUBLIC int pnam_checkpoint_replace_field_v1(const char* path,const PnamCheckpointEntryV1* entry);
+typedef struct PnamTrainingCheckpointBlockV1 {
+    const uint64_t* shape;
+    size_t ndim;
+    size_t count;
+    float* weights;
+    float* first;
+    float* second;
+    float* average;
+} PnamTrainingCheckpointBlockV1;
+enum { PNAM_CKPT_SCHEDULE=1, PNAM_CKPT_AVERAGE=2, PNAM_CKPT_LITE_BEST=4 };
+typedef struct PnamTrainingCheckpointClocksV1 {
+    uint64_t epoch, step, schedule_step, average_count;
+    double best, lite_best;
+    unsigned flags;
+} PnamTrainingCheckpointClocksV1;
+// The metadata array contains optional non-tensor fields only. An initial
+// checkpoint can omit first/second pointers; native code supplies zero moments.
+PNAM_PUBLIC int pnam_training_checkpoint_write_v1(const char* path,
+    const PnamTrainingCheckpointClocksV1* clocks,const PnamTrainingCheckpointBlockV1* blocks,
+    size_t count,const PnamCheckpointEntryV1* metadata,size_t metadata_count,int initial);
+PNAM_PUBLIC int pnam_training_checkpoint_clocks_v1(PnamCheckpointReader* reader,PnamTrainingCheckpointClocksV1* clocks);
+// Validate all requested raw/averaged tensors before copying to any destination.
+PNAM_PUBLIC int pnam_training_checkpoint_restore_v1(PnamCheckpointReader* reader,
+    const PnamTrainingCheckpointBlockV1* blocks,size_t count);
+PNAM_PUBLIC int pnam_training_checkpoint_inactive_v1(PnamCheckpointReader* reader,
+    uint64_t step,int64_t* clocks,size_t count);
+PNAM_PUBLIC int pnam_training_checkpoint_guard_v1(PnamCheckpointReader* reader,
+    double* typical,uint64_t* seen,size_t count);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise
