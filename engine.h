@@ -242,6 +242,12 @@ PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* pool, const int* channels, const 
 PNAM_PUBLIC int pnam_cpu_pool_validation_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
     size_t first,size_t count,const float* const* lite,const float* const* full,
     const int* channels,const float* scales,int activation,int active_mask,double* errors);
+/* Extended validation supports a shared causal IR with a fixed first tap.
+ * fft_flags has one entry per window when taps are nonzero. */
+PNAM_PUBLIC int pnam_cpu_pool_validation_v2(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t first,size_t count,const float* const* lite,const float* const* full,
+    const int* channels,const float* scales,int activation,int active_mask,int taps,
+    const uint8_t* fft_flags,double* errors);
 PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* pool, const float* predictions,
     const float* targets, const float* coefficients, size_t count, size_t frames,
     PnamSpectral* const* spectral, int spectral_convergence, float* gradients);
@@ -537,6 +543,15 @@ PNAM_PUBLIC int pnam_gpu_add_packed(PnamGpuEngine* e, float lite_scale, float fu
 // Evaluation-only prediction: separate offsets/recording, no training forward state.
 PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weights,
         const float* inputs, const uint32_t* starts, float* outputs);
+/* Execute an ordered validation block using two tables of existing GPU
+ * engine/side handles, each with partitions entries. No model or audio
+ * uploads are retained by the validation caller. resident_bases indexes
+ * compacted plan rows, negative means nonresident. Prediction mode is
+ * single-device, no IR and one capture per native batch. */
+PNAM_PUBLIC int pnam_gpu_validation_v1(PnamValidationPlan* plan,size_t first,size_t count,
+    PnamGpuEngine* const* engines,const int* slots,size_t partitions,
+    const float* const* lite,const float* const* full,int active_mask,int prediction,
+    const int64_t* resident_bases,size_t resident_samples,int taps,int fft_ir,double* errors);
 PNAM_PUBLIC int pnam_gpu_set_packed_cache_limit(PnamGpuEngine* e, size_t count);
 PNAM_PUBLIC size_t pnam_gpu_packed_recording_count(PnamGpuEngine* e);
 // [step count, write ms, record ms, submit/wait ms, GPU timestamp ms, read ms, reused count].

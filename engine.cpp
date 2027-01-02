@@ -1545,30 +1545,50 @@ PNAM_PUBLIC int pnam_cpu_pool_mse(PnamCpuPool* p, const int* channels, const int
 PNAM_PUBLIC int pnam_cpu_pool_validation_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
     size_t first,size_t count,const float* const* lite,const float* const* full,
     const int* channels,const float* scales,int activation,int active_mask,double* errors){
+    return pnam_cpu_pool_validation_v2(pool,plan,first,count,lite,full,channels,scales,activation,active_mask,0,nullptr,errors);
+}
+PNAM_PUBLIC int pnam_cpu_pool_validation_v2(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t first,size_t count,const float* const* lite,const float* const* full,
+    const int* channels,const float* scales,int activation,int active_mask,int taps,const uint8_t* fft_flags,double* errors){
 #ifndef PNAM_CPUGRAD_NO_GRAPH
     return guard([&]{
         require(pool&&plan&&channels&&scales&&errors&&count&&first==plan->cursor&&count<=plan->total-first&&
-                plan->context==PNAM_RECEPTIVE_FIELD&&active_mask>0&&active_mask<=3&&
+                (taps==0||(taps>=2&&taps<=8192&&fft_flags))&&
+                plan->context==PNAM_RECEPTIVE_FIELD+size_t(taps?taps-1:0)&&active_mask>0&&active_mask<=3&&
                 (!(active_mask&1)||lite)&&(!(active_mask&2)||full)&&
                 (activation==PNAM_ACT_LEAKY_RELU||activation==PNAM_ACT_FAST_TANH),
                 "Invalid native CPU validation block");
+        const size_t tail=taps?size_t(taps-1):0;
         std::atomic<size_t> next{0};std::atomic<bool> failed{false};
         pool->pool->Run([&](PnamCpuPool::Worker& worker,size_t){
-            std::vector<float> prediction;
+            std::vector<float> prediction,raw;
+            std::unique_ptr<PnamFirFft,decltype(&pnam_fir_fft_destroy)> fir(nullptr,pnam_fir_fft_destroy);
+            size_t fir_frames=0;
             for(;;){
                 const size_t i=next.fetch_add(1,std::memory_order_relaxed);
                 if(i>=count||failed.load(std::memory_order_relaxed))break;
                 try{
                     const auto w=plan->window(first+i);
                     const auto& row=plan->rows[w.row];
-                    require(w.frames<=size_t(INT32_MAX),"Validation window too long");
+                    require(w.frames<=size_t(INT32_MAX)-tail,"Validation window too long");
+                    if(tail)raw.resize(w.frames+tail);
                     prediction.resize(w.frames);
                     for(int side=0;side<2;++side)if(active_mask&(1<<side)){
                         const auto* weights=(side?full:lite)[w.row];
                         require(weights,"Missing validation weights");
-                        auto* k=worker.validationKernel(channels[side],int(w.frames),scales[side],activation,plan->frames);
-                        if(!k||a2_forward(k,weights,row.input+w.start,prediction.data())!=PNAM_OK)
+                        auto* k=worker.validationKernel(channels[side],int(w.frames+tail),scales[side],activation,plan->frames+tail);
+                        if(!k||a2_forward(k,weights,row.input+w.start,tail?raw.data():prediction.data())!=PNAM_OK)
                             throw std::runtime_error("Native CPU validation forward failed");
+                        if(tail){
+                            const float* coeff=weights+a2_count(k);
+                            if(fft_flags[i]){
+                                if(!fir||fir_frames!=w.frames){
+                                    fir.reset(pnam_fir_fft_create(w.frames,size_t(taps)));fir_frames=w.frames;
+                                }
+                                if(!fir||pnam_fir_fft_forward(fir.get(),raw.data(),coeff,prediction.data())!=PNAM_OK)
+                                    throw std::runtime_error("Native CPU validation FIR failed");
+                            }else cpugrad::DirectFirForward(raw.data(),coeff,tail,w.frames,prediction.data());
+                        }
                         errors[2*i+side]=pnam::training_validation::squared_error(
                             prediction.data(),row.target+w.start,w.frames,false);
                     }
@@ -1581,7 +1601,7 @@ PNAM_PUBLIC int pnam_cpu_pool_validation_v1(PnamCpuPool* pool,PnamValidationPlan
     });
 #else
     (void)pool;(void)plan;(void)first;(void)count;(void)lite;(void)full;(void)channels;(void)scales;
-    (void)activation;(void)active_mask;(void)errors;
+    (void)activation;(void)active_mask;(void)taps;(void)fft_flags;(void)errors;
     return fail("built without the cpugrad graph");
 #endif
 }
@@ -3770,6 +3790,163 @@ PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weight
     });
 #else
     (void)e; (void)side; (void)weights; (void)inputs; (void)starts; (void)outputs;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_validation_v1(PnamValidationPlan* plan,size_t first,size_t count,
+    PnamGpuEngine* const* engines,const int* slots,size_t partitions,const float* const* lite,
+    const float* const* full,int mask,int prediction,const int64_t* resident_bases,
+    size_t resident_samples,int taps,int fft_ir,double* errors){
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&]{
+        require(plan&&engines&&slots&&partitions&&partitions<=256&&count&&first==plan->cursor&&
+                count<=plan->total-first&&mask>0&&mask<=3&&errors&&
+                (!(mask&1)||lite)&&(!(mask&2)||full)&&(prediction==0||prediction==1)&&
+                (taps==0||(taps>=2&&taps<=8192))&&(fft_ir==0||fft_ir==1)&&
+                (!prediction||(partitions==1&&taps==0)),"Invalid GPU validation block");
+        const size_t tail=taps?size_t(taps-1):0;
+        require(plan->frames<=size_t(INT32_MAX)-tail,"Invalid GPU validation frame count");
+        const size_t raw_frames=plan->frames+tail;
+        require(plan->context==PNAM_RECEPTIVE_FIELD+tail,"Invalid GPU validation context");
+        const size_t in_len=plan->context+plan->frames;
+        size_t batch=0;
+        bool shared=false;
+        for(int s=0;s<2;++s)if(mask&(1<<s)){
+            size_t total=0;
+            for(size_t p=0;p<partitions;++p){
+                const size_t j=s*partitions+p;auto* e=engines[j];
+                require(e&&e->options.batch>0&&size_t(e->options.frames)==raw_frames&&
+                        slots[j]>=0&&slots[j]<int(e->sides.size())&&
+                        sideInputLength(e,slots[j])==in_len,"Invalid GPU validation engine geometry");
+                total+=size_t(e->options.batch);
+                for(size_t q=0;q<j;++q)if((mask&(1<<(q/partitions)))&&engines[q]==e){
+                    require(q/partitions!=size_t(s)&&partitions==1&&slots[q]!=slots[j],
+                            "GPU validation engines overlap");
+                    shared=true;
+                }
+            }
+            require(!batch||batch==total,"GPU validation partition batch mismatch");batch=total;
+        }
+        // Each side keeps exactly the former batch boundaries; full legacy
+        // batches use native MSE*frames, partial ones use float32 host SSE.
+        auto run_side=[&](int side,size_t begin,size_t end){
+            const float* const* weights=side?full:lite;
+            std::unique_ptr<PnamFirFft,decltype(&pnam_fir_fft_destroy)> fir(nullptr,pnam_fir_fft_destroy);
+            for(size_t start=begin;start<end;start+=batch){
+                const size_t n=std::min(batch,end-start);
+                std::vector<pnam::training_validation::Window> windows;
+                windows.reserve(n);
+                for(size_t k=0;k<n;++k)windows.push_back(plan->window(first+start+k));
+                if(prediction)for(const auto& w:windows)
+                    require(w.row==windows.front().row,"GPU prediction batch crosses captures");
+                bool full_batch=!prediction&&!tail&&n==batch;
+                if(full_batch)for(const auto& w:windows)if(w.frames!=plan->frames)full_batch=false;
+                // Keep partition dispatch parallel, but perform the host FIR
+                // and ordered SSE after the independent device calls finish.
+                struct Part{
+                    PnamGpuEngine* e;int slot;size_t offset,capacity,valid,base;
+                    std::vector<float> inputs,weights,targets,output;std::vector<double> mse;
+                    std::vector<uint32_t> starts;
+                };
+                std::vector<Part> parts;parts.reserve(partitions);
+                size_t offset=0;
+                for(size_t p=0;p<partitions;++p){
+                    const size_t j=side*partitions+p;auto* e=engines[j];
+                    const size_t capacity=size_t(e->options.batch),valid=offset<n?std::min(capacity,n-offset):0;
+                    const size_t base=sideAt(e,slots[j]).count();
+                    Part part{e,slots[j],offset,capacity,valid,base};
+                    part.output.resize(capacity*raw_frames);
+                    if(prediction){
+                        const auto row=windows.front().row;
+                        const int64_t resident=resident_bases?resident_bases[row]:-1;
+                        bool use_resident=resident>=0&&uint64_t(resident)<=resident_samples;
+                        if(use_resident){
+                            for(const auto& w:windows){
+                                if(w.start>resident_samples-size_t(resident)||
+                                   in_len>resident_samples-size_t(resident)-w.start||
+                                   uint64_t(resident)+w.start>UINT32_MAX){use_resident=false;break;}
+                            }
+                        }
+                        if(use_resident){
+                            for(const auto& w:windows)part.starts.push_back(uint32_t(uint64_t(resident)+w.start));
+                            part.starts.resize(capacity,part.starts.back());
+                        }
+                        require(weights[row]!=nullptr,"Missing GPU validation weights");
+                        part.weights.assign(weights[row],weights[row]+base);
+                    }else{
+                        part.weights.resize(capacity*base,0.f);
+                        if(full_batch){part.targets.resize(capacity*plan->frames);part.mse.resize(capacity*2);}
+                        for(size_t k=0;k<valid;++k){
+                            const auto& w=windows[offset+k];
+                            require(weights[w.row]!=nullptr,"Missing GPU validation weights");
+                            std::copy_n(weights[w.row],base,part.weights.data()+k*base);
+                            if(full_batch)std::copy_n(plan->rows[w.row].target+w.start,plan->frames,
+                                                    part.targets.data()+k*plan->frames);
+                        }
+                    }
+                    if(part.starts.empty()){
+                        part.inputs.resize(capacity*in_len,0.f);
+                        for(size_t k=0;k<valid;++k){
+                            const auto& w=windows[offset+k];const auto& r=plan->rows[w.row];
+                            std::copy_n(r.input+w.start,w.frames+plan->context,part.inputs.data()+k*in_len);
+                        }
+                    }
+                    parts.push_back(std::move(part));offset+=capacity;
+                }
+                auto dispatch=[&](Part& p){
+                    const int rc=prediction?pnam_gpu_predict(p.e,p.slot,p.weights.data(),
+                        p.starts.empty()?p.inputs.data():nullptr,p.starts.empty()?nullptr:p.starts.data(),p.output.data()):
+                        pnam_gpu_forward_per_window(p.e,p.slot,p.weights.data(),p.inputs.data(),
+                            full_batch?p.targets.data():nullptr,p.output.data(),full_batch?p.mse.data():nullptr);
+                    if(rc!=PNAM_OK)throw std::runtime_error(pnam_last_error());
+                };
+                if(parts.size()==1)dispatch(parts[0]);
+                else{
+                    std::vector<std::future<void>> tasks;
+                    for(auto& p:parts)tasks.emplace_back(std::async(std::launch::async,[&dispatch,p=&p]{dispatch(*p);}));
+                    for(auto& task:tasks)task.get();
+                }
+                std::vector<float> filtered(tail?plan->frames:0);
+                for(auto& p:parts)for(size_t k=0;k<p.valid;++k){
+                    const auto& w=windows[p.offset+k];const auto& row=plan->rows[w.row];
+                    double value;
+                    if(full_batch)value=p.mse[k*2]*double(plan->frames);
+                    else{
+                        const float* pred=p.output.data()+k*raw_frames;
+                        if(tail){
+                            const float* coeff=weights[w.row]+p.base;
+                            if(fft_ir){
+                                if(!fir)fir.reset(pnam_fir_fft_create(plan->frames,size_t(taps)));
+                                if(!fir||pnam_fir_fft_forward(fir.get(),pred,coeff,filtered.data())!=PNAM_OK)
+                                    throw std::runtime_error("Native GPU validation FIR failed");
+                            }else cpugrad::DirectFirForward(pred,coeff,tail,plan->frames,filtered.data());
+                            pred=filtered.data();
+                        }
+                        value=pnam::training_validation::squared_error(pred,row.target+w.start,w.frames,prediction!=0);
+                    }
+                    errors[2*(start+p.offset+k)+side]=value;
+                }
+            }
+        };
+        // Shared packed handles must never be called concurrently. Dedicated
+        // prediction retains its original Lite-then-Full side ordering.
+        if(mask==3&&!prediction&&!shared){
+            auto full_task=std::async(std::launch::async,[&]{run_side(1,0,count);});
+            run_side(0,0,count);full_task.get();
+        }else if(prediction){
+            for(size_t start=0;start<count;start+=batch)
+                for(int side=0;side<2;++side)if(mask&(1<<side))run_side(side,start,std::min(count,start+batch));
+        }else{
+            for(int side=1;side>=0;--side)if(mask&(1<<side))run_side(side,0,count);
+        }
+        if(mask!=3)for(size_t k=0;k<count;++k)
+            errors[2*k+(mask==1?1:0)]=errors[2*k+(mask==1?0:1)];
+        return PNAM_OK;
+    });
+#else
+    (void)plan;(void)first;(void)count;(void)engines;(void)slots;(void)partitions;(void)lite;(void)full;
+    (void)mask;(void)prediction;(void)resident_bases;(void)resident_samples;(void)taps;(void)fft_ir;(void)errors;
     return fail("built without gpugrad/Vulkan");
 #endif
 }
