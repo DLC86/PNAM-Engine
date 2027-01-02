@@ -119,9 +119,14 @@ PNAM_PUBLIC const char* pnam_a2_initial_config_v1(int channels, int activation);
 /* Finalize a packed native A2 export using already measured branch metrics.
  * request_json contains advanced_training, measured (two entries, inactive
  * slots null), optional capture and train_scores, and intermediate. Input
- * weights are never modified. The returned UTF-8 JSON is borrowed until the
+ * weights are never modified; the published copy uses lossless float32
+ * decimal compaction. The returned UTF-8 JSON is borrowed until the
  * next call on the same thread. */
 PNAM_PUBLIC int pnam_export_finalize_v1(const char* payload_json,const char* request_json,const char** out);
+/* Compact model weight arrays recursively, preserving integer weights,
+ * non-float32 doubles, metadata and config numbers. Same borrowed UTF-8
+ * lifetime as the finalizer. */
+PNAM_PUBLIC int pnam_export_compact_v1(const char* payload_json,const char** out);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);

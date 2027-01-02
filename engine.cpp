@@ -21,6 +21,7 @@
 #include "engine.h"
 #include "metadata_metrics.h"
 #include "export_finalization.h"
+#include "export_weight_compaction.h"
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
@@ -257,8 +258,23 @@ PNAM_PUBLIC int pnam_export_finalize_v1(const char* payload_json,const char* req
         *out=nullptr;
         thread_local std::string exported;
         using namespace pnam::export_finalization;
-        exported=finalize(Json::parse(payload_json),Json::parse(request_json),date_now()).dump();
+        auto payload=finalize(Json::parse(payload_json),Json::parse(request_json),date_now());
+        pnam::export_weight_compaction::compact(payload);
+        exported=payload.dump();
         *out=exported.c_str();
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC int pnam_export_compact_v1(const char* payload_json,const char** out) {
+    return guard([&]{
+        require(payload_json&&out,"Missing export compaction arguments");
+        *out=nullptr;
+        thread_local std::string compacted;
+        auto payload=pnam::export_weight_compaction::Json::parse(payload_json);
+        pnam::export_weight_compaction::compact(payload);
+        compacted=payload.dump();
+        *out=compacted.c_str();
         return PNAM_OK;
     });
 }
