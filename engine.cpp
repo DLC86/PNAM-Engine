@@ -5196,6 +5196,9 @@ PNAM_PUBLIC void pnam_training_model_layout_destroy_v1(PnamTrainingModelLayout* 
 PNAM_PUBLIC int pnam_training_model_layout_info_v1(PnamTrainingModelLayout* p,const char** out) {
     return guard([&]{require(out,"Missing model layout info destination");*out=pnam::training_model_layout::info(p);return PNAM_OK;});
 }
+PNAM_PUBLIC int pnam_training_model_layout_export_v1(PnamTrainingModelLayout* p,const char** out) {
+    return guard([&]{require(out,"Missing model export destination");*out=pnam::training_model_layout::export_model(p);return PNAM_OK;});
+}
 PNAM_PUBLIC int pnam_training_model_layout_storage_v1(PnamTrainingModelLayout* p,size_t side,float** data,size_t* count) {
     return guard([&]{require(data,"Missing model layout storage destination");*data=pnam::training_model_layout::storage(p,side,count);return PNAM_OK;});
 }

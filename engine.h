@@ -729,6 +729,8 @@ PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_create_v1(const 
 PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_clone_v1(const PnamTrainingModelLayout* layout);
 PNAM_PUBLIC void pnam_training_model_layout_destroy_v1(PnamTrainingModelLayout* layout);
 PNAM_PUBLIC int pnam_training_model_layout_info_v1(PnamTrainingModelLayout* layout,const char** json);
+// JSON export is owned by the layout until the next export or destruction.
+PNAM_PUBLIC int pnam_training_model_layout_export_v1(PnamTrainingModelLayout* layout,const char** json);
 PNAM_PUBLIC int pnam_training_model_layout_storage_v1(PnamTrainingModelLayout* layout,size_t side,float** data,size_t* count);
 
 // Live model weights are borrowed; the caller must keep them alive and stable.

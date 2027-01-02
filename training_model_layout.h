@@ -7,5 +7,6 @@ PnamTrainingModelLayout* create(const char* template_json);
 PnamTrainingModelLayout* clone(const PnamTrainingModelLayout*);
 void destroy(PnamTrainingModelLayout*);
 const char* info(PnamTrainingModelLayout*);
+const char* export_model(PnamTrainingModelLayout*);
 float* storage(PnamTrainingModelLayout*,size_t side,size_t* count);
 }
