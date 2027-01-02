@@ -644,6 +644,24 @@ PNAM_PUBLIC int pnam_training_checkpoint_inactive_v1(PnamCheckpointReader* reade
     uint64_t step,int64_t* clocks,size_t count);
 PNAM_PUBLIC int pnam_training_checkpoint_guard_v1(PnamCheckpointReader* reader,
     double* typical,uint64_t* seen,size_t count);
+/* Live session clocks, separate from the pending validation/checkpoint snapshot.
+ * One coordinator owns this handle; destroy it on interruption or completion.
+ * All operations are transactional on invalid input. */
+typedef struct PnamTrainingSession PnamTrainingSession;
+typedef struct PnamTrainingSessionClocksV1 {
+    uint64_t epoch,step,schedule_step,committed_epoch;
+} PnamTrainingSessionClocksV1;
+PNAM_PUBLIC PnamTrainingSession* pnam_training_session_create_v1(uint64_t epoch,uint64_t step,uint64_t schedule_step,int modern);
+PNAM_PUBLIC void pnam_training_session_destroy_v1(PnamTrainingSession* session);
+PNAM_PUBLIC int pnam_training_session_begin_v1(PnamTrainingSession* session,uint64_t epoch,uint64_t batches);
+PNAM_PUBLIC int pnam_training_session_progress_v1(PnamTrainingSession* session,uint64_t done,uint64_t count,uint64_t rejected,PnamTrainingSessionClocksV1* clocks);
+PNAM_PUBLIC int pnam_training_session_finish_v1(PnamTrainingSession* session,PnamTrainingSessionClocksV1* clocks);
+PNAM_PUBLIC int pnam_training_session_commit_v1(PnamTrainingSession* session,uint64_t epoch,uint64_t step,uint64_t schedule_step);
+/* Native checkpoint selection; candidates in chronological insertion order.
+ * append=1 returns retained indices after adding the final candidate;
+ * append=0 returns the selected index. Output capacity must be >= count. */
+typedef struct PnamTrainingCandidateV1 {uint64_t epoch;double validation,train;} PnamTrainingCandidateV1;
+PNAM_PUBLIC int pnam_training_selection_v1(const PnamTrainingCandidateV1* items,size_t count,int method,double alpha,int append,size_t* indices,size_t* retained);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise

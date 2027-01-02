@@ -23,6 +23,7 @@
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
+#include "training_session.h"
 #include "checkpoint_npz.h"
 #include "training_checkpoint.h"
 #include "ConditionerActivation.h"
@@ -5048,6 +5049,34 @@ PNAM_PUBLIC int pnam_training_checkpoint_inactive_v1(PnamCheckpointReader* reade
 PNAM_PUBLIC int pnam_training_checkpoint_guard_v1(PnamCheckpointReader* reader,double* typical,uint64_t* seen,size_t count) {
     return guard([&] {require(reader,"Missing checkpoint reader");
         pnam::checkpoint::guard_state(reader->impl,typical,seen,count);return PNAM_OK;});
+}
+
+struct PnamTrainingSession : pnam::training_session::Session {
+    using Session::Session;
+};
+PNAM_PUBLIC PnamTrainingSession* pnam_training_session_create_v1(uint64_t epoch,uint64_t step,uint64_t schedule,int modern) {
+    PnamTrainingSession* result=nullptr;
+    guard([&] {require(modern==0||modern==1,"Invalid training clock policy");
+        result=new PnamTrainingSession(epoch,step,schedule,modern!=0);return PNAM_OK;});
+    return result;
+}
+PNAM_PUBLIC void pnam_training_session_destroy_v1(PnamTrainingSession* s) {delete s;}
+PNAM_PUBLIC int pnam_training_session_begin_v1(PnamTrainingSession* s,uint64_t epoch,uint64_t batches) {
+    return guard([&] {require(s!=nullptr,"Missing training session");s->begin(epoch,batches);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_session_progress_v1(PnamTrainingSession* s,uint64_t done,uint64_t count,uint64_t rejected,PnamTrainingSessionClocksV1* clocks) {
+    return guard([&] {require(s&&clocks,"Missing training session or clocks");s->progress(done,count,rejected);*clocks=s->live;return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_session_finish_v1(PnamTrainingSession* s,PnamTrainingSessionClocksV1* clocks) {
+    return guard([&] {require(s&&clocks,"Missing training session or clocks");s->finish();*clocks=s->live;return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_session_commit_v1(PnamTrainingSession* s,uint64_t epoch,uint64_t step,uint64_t schedule) {
+    return guard([&] {require(s!=nullptr,"Missing training session");s->commit(epoch,step,schedule);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_selection_v1(const PnamTrainingCandidateV1* items,size_t count,int method,double alpha,int append,size_t* indices,size_t* retained) {
+    return guard([&] {require(indices&&retained&&(append==0||append==1),"Invalid checkpoint selection destination");
+        const auto result=pnam::training_session::selection(items,count,method,alpha,append!=0);
+        std::copy(result.begin(),result.end(),indices);*retained=result.size();return PNAM_OK;});
 }
 
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,
