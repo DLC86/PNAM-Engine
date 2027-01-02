@@ -812,6 +812,16 @@ typedef int (*PnamTrainingShuffle)(size_t*, size_t, void*);
 PNAM_PUBLIC int pnam_training_batch_plan(const size_t* lengths, size_t captures,
     size_t batch, int drop_last, PnamTrainingShuffle shuffle, void* context,
     size_t* permutation, size_t* starts, size_t* counts, size_t* total);
+/* Seeded native planner. Entropy is a nonempty array of little-endian uint32
+ * words (zero is one zero word). Synthetic flags are per capture. Capacity
+ * is the length of EACH output array, at least sum(lengths). permutation is
+ * the independently shuffled per-capture order (legacy mutable chunks);
+ * indices is the concatenated final batches, counts has *total entries.
+ * All indices refer to the caller's original flattened windows. */
+PNAM_PUBLIC int pnam_training_batch_plan_seeded_v1(const size_t* lengths,size_t captures,
+    const uint8_t* synthetic,size_t batch,int drop_last,size_t combinations,
+    const uint32_t* entropy,size_t entropy_count,size_t capacity,
+    size_t* permutation,size_t* indices,size_t* counts,size_t* total);
 /* Callback returns 1 to proceed, 0 to stop, or <0 on host error.
  * Loop return 1 denotes an orderly interruption, 0 normal completion. */
 typedef int (*PnamTrainingEpochCallback)(size_t, void*);

@@ -24,6 +24,7 @@
 #include "hyper_initialization.h"
 #include "training_state.h"
 #include "training_buffers.h"
+#include "training_batch_plan.h"
 #include "training_model_layout.h"
 #include "training_session.h"
 #include "training_telemetry.h"
@@ -6106,6 +6107,19 @@ PNAM_PUBLIC int pnam_training_batch_plan(const size_t* lengths, size_t captures,
             counts[i] = batches[order[i]].second;
         }
         *total = order.size();
+        return PNAM_OK;
+    });
+}
+
+PNAM_PUBLIC int pnam_training_batch_plan_seeded_v1(const size_t* lengths,size_t captures,
+    const uint8_t* synthetic,size_t batch,int drop_last,size_t combinations,
+    const uint32_t* entropy,size_t entropy_count,size_t capacity,
+    size_t* permutation,size_t* indices,size_t* counts,size_t* total) {
+    return guard([&]{
+        require(drop_last==0||drop_last==1,"Invalid drop-last policy");
+        pnam::training_batch_plan::Random rng(entropy,entropy_count);
+        pnam::training_batch_plan::plan(lengths,captures,synthetic,batch,drop_last!=0,combinations,
+            rng,capacity,permutation,indices,counts,total);
         return PNAM_OK;
     });
 }
