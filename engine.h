@@ -692,6 +692,24 @@ PNAM_PUBLIC int pnam_training_file_candidate_v1(const char* directory,uint64_t e
 PNAM_PUBLIC int pnam_training_file_publish_v1(const char* directory,const char* destination,uint64_t full,uint64_t lite);
 PNAM_PUBLIC int pnam_training_file_prune_v1(const char* directory,const uint64_t* retained,size_t count);
 PNAM_PUBLIC int pnam_training_file_late_v1(const char* directory,uint64_t epoch,int side,double value);
+/* Worker control protocol. A decision is latched for the current safe point.
+ * Stage: 0 preparation/foreground validation, 1 batch, 2 epoch boundary,
+ * 3 between members. Action: 0 none, 1 pause, 2 stop, 3 switch_device.
+ * At a safe point drain requests completion of the native pending snapshot
+ * before reporting interruption. The current incomplete epoch is not committed.
+ * For static jobs callers may supply recovery-validated command/holds JSON. */
+typedef struct PnamTrainingControl PnamTrainingControl;
+typedef struct PnamTrainingControlDecisionV1 {int action,drain,interrupt,switch_device;} PnamTrainingControlDecisionV1;
+PNAM_PUBLIC PnamTrainingControl* pnam_training_control_create_v1(const char* job,int static_members);
+PNAM_PUBLIC void pnam_training_control_destroy_v1(PnamTrainingControl* control);
+PNAM_PUBLIC int pnam_training_control_decide_v1(PnamTrainingControl* control,const PnamTrainingSession* session,
+    uint64_t member,int stage,uint64_t limit,const char* command_json,const char* holds_json,PnamTrainingControlDecisionV1* decision);
+PNAM_PUBLIC int pnam_training_control_epoch_target_v1(PnamTrainingControl* control,uint64_t fallback,uint64_t* target);
+/* Export path is owned by the control until the next request or destruction.
+ * Null means no unacknowledged request. Result refers to the captured ID, even
+ * if the UI atomically publishes a newer request during export. */
+PNAM_PUBLIC int pnam_training_control_export_request_v1(PnamTrainingControl* control,const char** path);
+PNAM_PUBLIC int pnam_training_control_export_result_v1(PnamTrainingControl* control,int ok,const char* error);
 /* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
  * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
  * steps=0 selects the historical epoch-based duration recipe. Otherwise

@@ -26,6 +26,7 @@
 #include "training_session.h"
 #include "training_telemetry.h"
 #include "training_files.h"
+#include "training_control.h"
 #include "checkpoint_npz.h"
 #include "training_checkpoint.h"
 #include "ConditionerActivation.h"
@@ -5129,6 +5130,25 @@ PNAM_PUBLIC int pnam_training_file_prune_v1(const char* directory,const uint64_t
 }
 PNAM_PUBLIC int pnam_training_file_late_v1(const char* directory,uint64_t epoch,int side,double value) {
     return guard([&] {pnam::training_files::late_train(directory,epoch,side,value);return PNAM_OK;});
+}
+
+PNAM_PUBLIC PnamTrainingControl* pnam_training_control_create_v1(const char* job,int static_members) {
+    PnamTrainingControl* result=nullptr;
+    guard([&] {require(static_members==0||static_members==1,"Invalid training member mode");result=pnam::training_control::create(job,static_members!=0);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC void pnam_training_control_destroy_v1(PnamTrainingControl* c){pnam::training_control::destroy(c);}
+PNAM_PUBLIC int pnam_training_control_decide_v1(PnamTrainingControl* c,const PnamTrainingSession* s,uint64_t member,int stage,uint64_t limit,const char* command_json,const char* holds_json,PnamTrainingControlDecisionV1* out) {
+    return guard([&] {require(out&&(stage==0||stage==3||s),"Missing training control decision or session");
+        *out=pnam::training_control::decide(c,member,stage,s&&s->waiting,s?s->live.epoch:0,limit,command_json,holds_json);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_control_epoch_target_v1(PnamTrainingControl* c,uint64_t fallback,uint64_t* target) {
+    return guard([&] {require(target,"Missing epoch target destination");*target=pnam::training_control::epoch_target(c,fallback);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_control_export_request_v1(PnamTrainingControl* c,const char** path) {
+    return guard([&] {require(path,"Missing export request destination");*path=pnam::training_control::export_request(c);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_control_export_result_v1(PnamTrainingControl* c,int ok,const char* error) {
+    return guard([&] {require(ok==0||ok==1,"Invalid export result status");pnam::training_control::export_result(c,ok!=0,error);return PNAM_OK;});
 }
 
 PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,

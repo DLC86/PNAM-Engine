@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "training_files.h"
+#include "training_control.h"
 #include "atomic_file.h"
 #include "json.hpp" // pinned NeuralAudio/nlohmann dependency
 #include <algorithm>
@@ -94,3 +95,100 @@ void late_train(const char* directory,uint64_t epoch,int side,double value) {
     if(!training.contains(key)||training.at(key).is_null()) {training[key]=value;save(file,payload);}
 }
 } // namespace pnam::training_files
+
+// The worker protocol uses the same pinned JSON implementation and atomic writer
+// as checkpoint/model files, rather than a second parser or a Python dependency.
+struct PnamTrainingControl {
+    std::filesystem::path job;
+    bool static_members;
+    nlohmann::json request;
+    std::string export_path;
+};
+namespace pnam::training_control {
+namespace fs=std::filesystem;
+using Json=nlohmann::json;
+using pnam::training_files::require;
+Json object(const char* data) {
+    auto j=Json::parse(data);
+    require(j.is_object(),"Invalid training control document");return j;
+}
+Json optional(const fs::path& file) {
+    std::ifstream in(file,std::ios::binary);
+    if(!in) {
+        if(!fs::exists(file))return Json::object();
+        throw std::runtime_error("Cannot open training control document");
+    }
+    auto j=Json::parse(in);
+    require(j.is_object(),"Invalid training control document");return j;
+}
+bool truthy(const Json& value) {
+    if(value.is_null())return false;
+    if(value.is_boolean())return value.get<bool>();
+    if(value.is_string())return !value.get_ref<const std::string&>().empty();
+    if(value.is_number())return value.get<double>()!=0.;
+    return !value.empty();
+}
+int action_code(const Json& action) {
+    if(action=="pause")return 1;
+    if(action=="stop")return 2;
+    if(action=="switch_device")return 3;
+    return 0;
+}
+PnamTrainingControl* create(const char* job,bool static_members) {
+    return new PnamTrainingControl{pnam::training_files::path(job),static_members,Json(),{}};
+}
+void destroy(PnamTrainingControl* c){delete c;}
+PnamTrainingControlDecisionV1 decide(PnamTrainingControl* c,uint64_t member,int stage,
+    bool pending,uint64_t epoch,uint64_t limit,const char* command_json,const char* holds_json) {
+    require(c&&stage>=0&&stage<=3,"Invalid training control safe point");
+    const auto command=command_json?object(command_json):optional(c->job/"command.json");
+    const auto action=command.value("action",Json());
+    int code=action_code(action);
+    if(c->static_members&&stage!=3&&!truthy(action)) {
+        const auto holds=holds_json?object(holds_json):optional(c->job/"member-control.json");
+        const auto hold=holds.value(std::to_string(member),Json());
+        if(hold=="paused")code=1;
+        else if(hold=="stopped")code=2;
+    }
+    const bool stop=code==1||code==2;
+    PnamTrainingControlDecisionV1 result{code,0,0,0};
+    if(stage==0)result.interrupt=int(stop);
+    else if(stage==1) {
+        result.drain=int(pending&&(stop||code==3));
+        result.interrupt=int(stop);
+        result.switch_device=int(pending&&code==3);
+    } else if(stage==2) {
+        result.drain=int(pending&&(stop||code==3||epoch>=limit));
+        result.interrupt=int(stop);
+        result.switch_device=int(code==3&&epoch<limit);
+    } else result.switch_device=int(code==3);
+    return result;
+}
+uint64_t epoch_target(PnamTrainingControl* c,uint64_t fallback) {
+    require(c,"Missing training control");
+    const auto target=optional(c->job/"epoch-target.json");
+    if(!target.contains("epochs"))return fallback;
+    const auto& n=target.at("epochs");
+    require(n.is_number_integer(),"Invalid training epoch target");
+    if(!n.is_number_unsigned())require(n.get<int64_t>()>=0,"Invalid training epoch target");
+    return n.get<uint64_t>();
+}
+const char* export_request(PnamTrainingControl* c) {
+    require(c,"Missing training control");
+    auto request=optional(c->job/"export-request.json");
+    if(request.empty()||request.at("id")==optional(c->job/"export-result.json").value("id",Json())) {
+        c->request=Json();c->export_path.clear();return nullptr;
+    }
+    auto path=request.at("path").get<std::string>();
+    require(!path.empty()&&path.find('\0')==std::string::npos,"Invalid intermediate export path");
+    c->request=std::move(request);c->export_path=std::move(path);return c->export_path.c_str();
+}
+void export_result(PnamTrainingControl* c,bool ok,const char* error) {
+    require(c&&!c->request.empty(),"No captured intermediate export request");
+    Json result={{"id",c->request.at("id")},{"ok",ok}};
+    if(ok)result["path"]=c->export_path;
+    else {require(error,"Missing export error");result["error"]=error;}
+    pnam::training_files::save(c->job/"export-result.json",result);
+    c->request=Json();c->export_path.clear();
+}
+} // namespace pnam::training_control
