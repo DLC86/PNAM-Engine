@@ -105,5 +105,39 @@ int main(){
     if(pnam_validation_mean_v1(plan,mean)||mean[0]!=(scores[0]+scores[2])/2.)return 29;
     double sse=0.;
     if(pnam_validation_sse_v1(x,y,10,0,&sse)||std::abs(sse-.5)>1e-14)return 30;
+    // Whole-split runner: one native CPU graph, partial final window,
+    // original source indices, cancellation before the next group.
+    const size_t ctx=6346,frame=4;
+    std::vector<float> ax(ctx+5,0.f),ay(ctx+5,.25f),bx(ctx+2,0.f),by(ctx+2,.5f);
+    const float* sx[]{ax.data(),ax.data(),bx.data()};
+    const float* sy[]{ay.data(),ay.data(),by.data()};
+    const size_t sl[]{ax.size(),ax.size(),bx.size()};
+    const uint8_t se[]{0,1,0};
+    std::vector<float> weights(1870,0.f);
+    const float* ww[]{weights.data(),weights.data()};
+    const int ch[]{3,8};const float sc[]{.02f,.02f};
+    auto* pool=pnam_cpu_pool_create(1);
+    if(!pool)return 31;
+    struct ClosePool{PnamCpuPool* p;~ClosePool(){pnam_cpu_pool_destroy(p);}} close_pool{pool};
+    struct Events {std::vector<size_t> rows,progress;bool cancel;bool bad=false;};
+    auto event=[](int type,size_t idx,size_t total,const double* score,void* user)->int {
+        auto& e=*static_cast<Events*>(user);
+        if(type==0)return e.cancel&&!e.progress.empty()?1:0;
+        if(type==1){e.rows.push_back(idx);if(total!=2||!score||score[0]!=1.||score[1]!=1.)e.bad=true;}
+        if(type==2){e.progress.push_back(idx);if(total!=3)e.bad=true;}
+        return 0;
+    };
+    for(bool cancel:{false,true}){
+        ClosePlan split{pnam_validation_create_v1(sx,sy,sl,se,3,ctx,frame)};
+        if(!split.p)return 32;
+        Events e{{},{},cancel};
+        int finished=-1;
+        if(pnam_cpu_validation_run_v1(pool,split.p,1,ww,nullptr,ch,sc,0,1,0,0,nullptr,
+                event,&e,&finished,mean)||e.bad)return 33;
+        if(cancel){
+            if(finished||e.progress!=std::vector<size_t>{1}||!e.rows.empty())return 34;
+        }else if(!finished||e.rows!=std::vector<size_t>{0,2}||
+                 e.progress!=std::vector<size_t>{1,2,3}||mean[0]!=1.||mean[1]!=1.)return 35;
+    }
     return 0;
 }

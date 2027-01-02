@@ -182,6 +182,15 @@ PNAM_PUBLIC int pnam_validation_scores_v1(PnamValidationPlan* plan,size_t first,
     double* scores,size_t* copied);
 PNAM_PUBLIC int pnam_validation_mean_v1(PnamValidationPlan* plan,double* out);
 PNAM_PUBLIC int pnam_validation_sse_v1(const float* prediction,const float* target,size_t count,int wide,double* out);
+/* Whole-split runner notifications, on the calling thread only:
+ * 0: poll cancellation before each group (index=completed windows);
+ * 1: completed capture (index=original source, score[2] borrowed);
+ * 2: progress after a group (index=completed windows).
+ * total is total windows except for event 1 (total selected captures).
+ * Return nonzero to stop; stopped runs return PNAM_OK, finished=0.
+ * A callback must not re-enter or mutate the active plan/backend.
+ */
+typedef int (*PnamValidationEventV1)(int event,size_t index,size_t total,const double* score,void* user);
 PNAM_PUBLIC int pnam_metadata_loudness(const float* response, size_t count,
                                       size_t stimulus_count, double* db);
 PNAM_PUBLIC int pnam_metadata_gain(const double* levels, double* gain);
@@ -248,6 +257,13 @@ PNAM_PUBLIC int pnam_cpu_pool_validation_v2(PnamCpuPool* pool,PnamValidationPlan
     size_t first,size_t count,const float* const* lite,const float* const* full,
     const int* channels,const float* scales,int activation,int active_mask,int taps,
     const uint8_t* fft_flags,double* errors);
+/* Execute every group and reduce its ESR in native order. For trainable IR
+ * partial_fft indexes compact rows; full_fft applies to complete windows.
+ * Callback is nullable. On successful completion mean[2] is populated. */
+PNAM_PUBLIC int pnam_cpu_validation_run_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t limit,const float* const* lite,const float* const* full,const int* channels,
+    const float* scales,int activation,int active_mask,int taps,int full_fft,const uint8_t* partial_fft,
+    PnamValidationEventV1 event,void* user,int* finished,double* mean);
 PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* pool, const float* predictions,
     const float* targets, const float* coefficients, size_t count, size_t frames,
     PnamSpectral* const* spectral, int spectral_convergence, float* gradients);
@@ -563,6 +579,11 @@ PNAM_PUBLIC int pnam_gpu_validation_v1(PnamValidationPlan* plan,size_t first,siz
     PnamGpuEngine* const* engines,const int* slots,size_t partitions,
     const float* const* lite,const float* const* full,int active_mask,int prediction,
     const int64_t* resident_bases,size_t resident_samples,int taps,int fft_ir,double* errors);
+PNAM_PUBLIC int pnam_gpu_validation_run_v1(PnamValidationPlan* plan,size_t limit,
+    PnamGpuEngine* const* engines,const int* slots,size_t partitions,
+    const float* const* lite,const float* const* full,int active_mask,int prediction,
+    const int64_t* resident_bases,size_t resident_samples,int taps,int fft_ir,
+    PnamValidationEventV1 event,void* user,int* finished,double* mean);
 PNAM_PUBLIC int pnam_gpu_set_packed_cache_limit(PnamGpuEngine* e, size_t count);
 PNAM_PUBLIC size_t pnam_gpu_packed_recording_count(PnamGpuEngine* e);
 // [step count, write ms, record ms, submit/wait ms, GPU timestamp ms, read ms, reused count].

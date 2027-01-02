@@ -78,6 +78,31 @@ struct Plan {
         out[0]=a/double(rows.size());out[1]=b/double(rows.size());
     }
 };
+// The backend supplies one bounded error block. The split runner owns the
+// complete scheduling, score reduction and notification order.
+template<class Dispatch,class Notify>
+int run(Plan& plan,size_t limit,bool per_capture,Dispatch&& dispatch,Notify&& notify,
+        int* finished,double* mean){
+    require(finished&&mean&&limit&&limit<=std::numeric_limits<size_t>::max()/2&&
+            plan.cursor==0&&!plan.rows.empty(), "Invalid validation split runner");
+    *finished=0;
+    std::vector<double> errors;
+    while(const size_t count=plan.group(limit,per_capture)){
+        const size_t first=plan.cursor;
+        if(notify(0,first,plan.total,nullptr))return 0;
+        errors.resize(count*2);
+        const int rc=dispatch(first,count,errors.data());
+        if(rc)return rc;
+        const size_t old=plan.completed;
+        plan.submit(first,errors.data(),count);
+        for(size_t row=old;row<plan.completed;++row)
+            if(notify(1,plan.rows[row].source,plan.rows.size(),plan.scores[row].data()))return 0;
+        if(notify(2,plan.cursor,plan.total,nullptr))return 0;
+    }
+    plan.mean(mean);
+    *finished=1;
+    return 0;
+}
 // CPU and legacy GPU predictors subtract and square in binary32; the
 // evaluation-only GPU path instead subtracts/squares in binary64.
 // Keep NumPy's buffered cast reduction for the former and its contiguous

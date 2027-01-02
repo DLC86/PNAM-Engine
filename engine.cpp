@@ -1643,6 +1643,32 @@ PNAM_PUBLIC int pnam_cpu_pool_validation_v2(PnamCpuPool* pool,PnamValidationPlan
     return fail("built without the cpugrad graph");
 #endif
 }
+PNAM_PUBLIC int pnam_cpu_validation_run_v1(PnamCpuPool* pool,PnamValidationPlan* plan,
+    size_t limit,const float* const* lite,const float* const* full,const int* channels,
+    const float* scales,int activation,int mask,int taps,int full_fft,const uint8_t* partial_fft,
+    PnamValidationEventV1 event,void* user,int* finished,double* mean){
+    if(finished)*finished=0;
+    return guard([&]{
+        require(plan&&pool&&(full_fft==0||full_fft==1)&&(!taps||partial_fft),
+                "Invalid CPU validation split");
+        std::vector<uint8_t> flags;
+        return pnam::training_validation::run(*plan,limit,false,
+            [&](size_t first,size_t count,double* errors){
+                if(taps){
+                    flags.resize(count);
+                    for(size_t i=0;i<count;++i){
+                        const auto w=plan->window(first+i);
+                        flags[i]=w.frames==plan->frames?uint8_t(full_fft):partial_fft[w.row];
+                    }
+                }
+                return pnam_cpu_pool_validation_v2(pool,plan,first,count,lite,full,channels,scales,
+                    activation,mask,taps,taps?flags.data():nullptr,errors);
+            },
+            [&](int type,size_t index,size_t total,const double* score){
+                return event?event(type,index,total,score,user):0;
+            },finished,mean);
+    });
+}
 PNAM_PUBLIC int pnam_cpu_pool_loss(PnamCpuPool* p, const float* predictions,
         const float* targets, const float* coefficients, size_t count, size_t frames,
         PnamSpectral* const* spectral, int spectral_convergence, float* gradients) {
@@ -3987,6 +4013,24 @@ PNAM_PUBLIC int pnam_gpu_validation_v1(PnamValidationPlan* plan,size_t first,siz
     (void)mask;(void)prediction;(void)resident_bases;(void)resident_samples;(void)taps;(void)fft_ir;(void)errors;
     return fail("built without gpugrad/Vulkan");
 #endif
+}
+
+PNAM_PUBLIC int pnam_gpu_validation_run_v1(PnamValidationPlan* plan,size_t limit,
+    PnamGpuEngine* const* engines,const int* slots,size_t partitions,const float* const* lite,
+    const float* const* full,int mask,int prediction,const int64_t* resident_bases,
+    size_t resident_samples,int taps,int fft_ir,PnamValidationEventV1 event,void* user,int* finished,double* mean){
+    if(finished)*finished=0;
+    return guard([&]{
+        require(plan&&(prediction==0||prediction==1),"Invalid GPU validation split");
+        return pnam::training_validation::run(*plan,limit,prediction!=0,
+            [&](size_t first,size_t count,double* errors){
+                return pnam_gpu_validation_v1(plan,first,count,engines,slots,partitions,lite,full,
+                    mask,prediction,resident_bases,resident_samples,taps,fft_ir,errors);
+            },
+            [&](int type,size_t index,size_t total,const double* score){
+                return event?event(type,index,total,score,user):0;
+            },finished,mean);
+    });
 }
 
 static int packedStepImpl(PnamGpuEngine* e, const float* liteWeights,
