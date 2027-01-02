@@ -210,7 +210,7 @@ inline void corpus_energies(const float* const* targets,const size_t* lengths,co
         require(lengths[i]>1,"Dual File ESR requires positive energy in real captures");
         const auto* y=targets[i];
         const double b=pairwise(0,lengths[i]-1,[&](size_t j){
-            const float hp=y[j+1]-pre*y[j];const double d=hp;return d*d;
+            const float filtered=pre*y[j];const float hp=y[j+1]-filtered;const double d=hp;return d*d;
         })/double(lengths[i]-1);
         require(std::isfinite(a)&&std::isfinite(b)&&a>0.&&b>0.,
                 "Dual File ESR requires positive energy in real captures");

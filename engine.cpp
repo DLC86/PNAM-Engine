@@ -23,6 +23,7 @@
 #include "export_finalization.h"
 #include "export_weight_compaction.h"
 #include "training_dataset.h"
+#include "training_audio.h"
 #include "static_initialization.h"
 #include "hyper_initialization.h"
 #include "training_state.h"
@@ -294,6 +295,41 @@ PNAM_PUBLIC PnamTrainingCapture* pnam_training_capture_create_v1(const float* in
         return PNAM_OK;
     });
     return result;
+}
+PNAM_PUBLIC int pnam_training_capture_load_v1(const char* input_path,const char* target_path,
+    int rate,size_t context,const char* row_json,const char* params_json,PnamTrainingCapture** out){
+    if(out)*out=nullptr;
+    return guard([&]{
+        require(out&&row_json&&params_json&&rate>0,"Invalid capture file arguments");
+        try{
+            namespace audio=pnam::training_audio;
+            audio::Wave input(audio::path(input_path)),target(audio::path(target_path));
+            require(input.rate()==rate&&target.rate()==rate&&input.channels()==1&&target.channels()==1&&
+                    input.count()==target.count(),
+                    "Fast CPU requires matching mono capture files at the project sample rate");
+            auto x=input.read<float>(0,input.count()),y=target.read<float>(0,target.count());
+            *out=new PnamTrainingCapture(x.data(),y.data(),x.size(),rate,context,audio::Json::parse(row_json),audio::Json::parse(params_json));
+            return PNAM_OK;
+        }catch(const pnam::training_audio::Unsupported& e){g_error=e.what();return PNAM_AUDIO_UNSUPPORTED;}
+    });
+}
+PNAM_PUBLIC int pnam_training_audio_info_v1(const char* audio_path,int* rate,int* channels,uint64_t* frames){
+    return guard([&]{
+        require(rate&&channels&&frames,"Missing audio info output");
+        try{
+            pnam::training_audio::Wave audio(pnam::training_audio::path(audio_path));
+            *rate=audio.rate();*channels=audio.channels();*frames=audio.count();return PNAM_OK;
+        }catch(const pnam::training_audio::Unsupported& e){g_error=e.what();return PNAM_AUDIO_UNSUPPORTED;}
+    });
+}
+PNAM_PUBLIC int pnam_training_pre_blip_noise_v1(const char* capture_path,int rate,double* out){
+    return guard([&]{
+        require(out,"Missing pre-blip noise output");
+        try{
+            *out=pnam::training_audio::pre_blip_noise(pnam::training_audio::path(capture_path),rate);
+            return PNAM_OK;
+        }catch(const pnam::training_audio::Unsupported& e){g_error=e.what();return PNAM_AUDIO_UNSUPPORTED;}
+    });
 }
 PNAM_PUBLIC void pnam_training_capture_destroy_v1(PnamTrainingCapture* capture){delete capture;}
 PNAM_PUBLIC int pnam_training_capture_views_v1(PnamTrainingCapture* capture,float** x,float** y,

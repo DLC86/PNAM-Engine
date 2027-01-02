@@ -2,6 +2,11 @@
 #include "engine.h"
 #include <cmath>
 #include <limits>
+#include <filesystem>
+#include <fstream>
+#include <chrono>
+#include <vector>
+#include <string>
 int main(){
     const float x[]{0,.125f,.25f,.375f,.5f,.625f,.75f,.875f,1.f,1.f};
     const float y[]{0,.125f,.25f,.375f,.5f,.625f,.75f,.875f,.5f,.5f};
@@ -51,5 +56,36 @@ int main(){
         1,nullptr,1,scales)||scales[0]!=1.||scales[1]!=1.)return 17;
     const double pairs[]{.125,.25,.25,.5,.5,1.};
     if(pnam_training_esr_reduce_v1(pairs,3,.5,scales)||scales[0]!=1.75||scales[1]!=3.5)return 18;
+    namespace fs=std::filesystem;
+    const auto temp=fs::temp_directory_path()/("pnam-audio-test-"+std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(temp/"captures_raw");
+    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}} cleanup{temp};
+    const auto wav=[](const fs::path& file,const std::vector<int>& samples){
+        std::ofstream out(file,std::ios::binary);
+        auto u=[&](uint32_t val,unsigned bytes){for(unsigned j=0;j<bytes;++j)out.put(char(val>>(8*j)));};
+        out.write("RIFF",4);u(uint32_t(36+samples.size()*2),4);out.write("WAVEfmt ",8);u(16,4);
+        u(1,2);u(1,2);u(48000,4);u(96000,4);u(2,2);u(16,2);
+        out.write("data",4);u(uint32_t(samples.size()*2),4);
+        for(int sample:samples)u(uint32_t(sample),2);
+    };
+    const auto utf8=[](const fs::path& p){auto u=p.u8string();return std::string(u.begin(),u.end());};
+    std::vector<int> input(4096,0),target(4096,-3276);
+    input[2048]=16384;
+    wav(temp/"input.wav",input);wav(temp/"target.wav",target);
+    const auto input_path=utf8(temp/"input.wav"),target_path=utf8(temp/"target.wav");
+    PnamTrainingCapture* loaded=nullptr;
+    if(pnam_training_capture_load_v1(input_path.c_str(),target_path.c_str(),48000,2,"{}","[]",&loaded)||!loaded)return 19;
+    Close loaded_close{loaded};
+    if(pnam_training_capture_views_v1(loaded,&a,&b,&n,&p,&k)||n!=4096||a[2048]!=.5f||b[0]!=float(-3276./32768.))return 20;
+    int rate=0,channels=0;uint64_t total=0;
+    if(pnam_training_audio_info_v1(input_path.c_str(),&rate,&channels,&total)||rate!=48000||channels!=1||total!=4096)return 21;
+    wav(temp/"captures_raw"/"played.wav",input);wav(temp/"captures_raw"/"raw.wav",target);
+    {std::ofstream manifest(temp/"captures_raw"/"manifest.json");
+     manifest<<R"({"captures":[{"y_path":"target.wav","playback":"played.wav","raw":"raw.wav","preamble_samples":3000}]})";}
+    double noise_power=0.;
+    const double sample=-3276./32768.;
+    if(pnam_training_pre_blip_noise_v1(target_path.c_str(),48000,&noise_power)||
+        std::abs(noise_power-sample*sample)>1e-16)return 22;
     return 0;
 }

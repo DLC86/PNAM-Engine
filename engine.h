@@ -134,6 +134,18 @@ PNAM_PUBLIC int pnam_export_compact_v1(const char* payload_json,const char** out
 typedef struct PnamTrainingCapture PnamTrainingCapture;
 PNAM_PUBLIC PnamTrainingCapture* pnam_training_capture_create_v1(const float* input,const float* target,
     size_t count,int rate,size_t context,const char* row_json,const char* params_json);
+/* Native uncompressed WAV file preparation; 1 requests the migration
+ * adapter's legacy decoder for an unsupported container/codec. Negative
+ * status means invalid/read failure, and *out is NULL on either failure. */
+#define PNAM_AUDIO_UNSUPPORTED 1
+PNAM_PUBLIC int pnam_training_capture_load_v1(const char* input_path,const char* target_path,
+    int rate,size_t context,const char* row_json,const char* params_json,PnamTrainingCapture** out);
+/* Read WAV metadata without decoding samples. */
+PNAM_PUBLIC int pnam_training_audio_info_v1(const char* audio_path,int* rate,int* channels,uint64_t* frames);
+/* Resolve the saved raw manifest and measure pre-blip noise at its actual
+ * timing, including aligned multi-pass averaging. Same unsupported status
+ * for raw formats outside the classic integer PCM reference path. */
+PNAM_PUBLIC int pnam_training_pre_blip_noise_v1(const char* capture_path,int rate,double* out);
 PNAM_PUBLIC void pnam_training_capture_destroy_v1(PnamTrainingCapture* capture);
 PNAM_PUBLIC int pnam_training_capture_views_v1(PnamTrainingCapture* capture,float** x,float** y,
     size_t* count,float** params,size_t* params_count);
