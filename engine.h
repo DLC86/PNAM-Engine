@@ -748,6 +748,18 @@ PNAM_PUBLIC int pnam_training_buffers_restore_v1(PnamTrainingBuffers* buffers,ui
 PNAM_PUBLIC int pnam_training_buffers_initialize_step_v1(PnamTrainingBuffers* buffers);
 PNAM_PUBLIC int pnam_training_buffers_update_v1(PnamTrainingBuffers* buffers,uint64_t epoch);
 
+// Configure once. Group mask restricts independent Full/Lite groups only.
+// counts has one entry per tensor when inactive_count is nonzero; spans are
+// sorted [start,end) pairs. The returned views are read-only triples
+// (global tensor, flat offset, length). Mutable clocks and guard slots are
+// owned by the arena and remain valid until destroy; serialize with training.
+PNAM_PUBLIC int pnam_training_buffers_policy_configure_v1(PnamTrainingBuffers* b,
+    const size_t* groups,size_t tensors,unsigned mask,int restrict_groups,size_t inactive_count,
+    const size_t* counts,const size_t* spans,size_t span_count,int guard_enabled);
+PNAM_PUBLIC int pnam_training_buffers_policy_state_v1(PnamTrainingBuffers* b,
+    int64_t** inactive,size_t* inactive_count,double** typical,size_t** seen,
+    const size_t** views,size_t* view_count,int* masked);
+
 /* C++ allocation for shared parameters and moments. Caller must retain an
  * owner for the lifetime of every non-owning view, then destroy exactly once. */
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count);

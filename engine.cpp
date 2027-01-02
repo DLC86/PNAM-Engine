@@ -5228,6 +5228,27 @@ PNAM_PUBLIC int pnam_training_buffers_update_v1(PnamTrainingBuffers* b,uint64_t 
     return guard([&]{require(b!=nullptr,"Missing training buffers");b->update(epoch);return PNAM_OK;});
 }
 
+PNAM_PUBLIC int pnam_training_buffers_policy_configure_v1(PnamTrainingBuffers* b,
+    const size_t* groups,size_t tensors,unsigned mask,int restrict_groups,size_t inactive_count,
+    const size_t* counts,const size_t* spans,size_t span_count,int guard_enabled) {
+    return guard([&]{require(b&&(restrict_groups==0||restrict_groups==1)&&(guard_enabled==0||guard_enabled==1),
+        "Invalid optimizer policy flags");
+        b->configure_policy(groups,tensors,mask,restrict_groups!=0,inactive_count,counts,spans,span_count,guard_enabled!=0);
+        return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_buffers_policy_state_v1(PnamTrainingBuffers* b,
+    int64_t** inactive,size_t* inactive_count,double** typical,size_t** seen,
+    const size_t** views,size_t* view_count,int* masked) {
+    return guard([&]{require(b&&b->policy_initialized&&inactive&&inactive_count&&typical&&seen&&views&&view_count&&masked,
+        "Missing optimizer policy state");
+        *inactive=b->inactive_steps.empty()?nullptr:b->inactive_steps.data();
+        *inactive_count=b->inactive_steps.size();
+        *typical=b->guard_enabled?b->guard_typical.data():nullptr;
+        *seen=b->guard_enabled?b->guard_seen.data():nullptr;
+        *views=b->views.empty()?nullptr:b->views.data();*view_count=b->views.size()/3;
+        *masked=int(b->masked);return PNAM_OK;});
+}
+
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count) {
     try {
         g_error.clear();
