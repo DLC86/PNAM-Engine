@@ -589,6 +589,17 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* session,
     size_t first_step, size_t captures, uint32_t windows, uint32_t stride,
     double seconds, double audio_rate, double hyper_rate, double decay, double clip,
     int adamw, size_t* completed);
+/* Versioned training-state primitives. Scheduler IDs 0 constant, 1 epoch
+ * exponential, 2 update exponential, 3 duration exponential, 4 cosine.
+ * steps=0 selects the historical epoch-based duration recipe. Otherwise
+ * epochs*steps is the planned number of attempted updates, not Adam's clock. */
+PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,
+    uint64_t epoch,uint64_t first_update,uint64_t epochs,uint64_t steps,double warmup,
+    double* out,size_t count);
+PNAM_PUBLIC int pnam_training_validate_weights_v1(const float* weights,size_t count);
+PNAM_PUBLIC int pnam_training_validate_adam_v1(const float* weights,const float* first,
+    const float* second,size_t count);
+PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,size_t count,double rate);
 /* C++ allocation for shared parameters and moments. Caller must retain an
  * owner for the lifetime of every non-owning view, then destroy exactly once. */
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count);
@@ -682,4 +693,5 @@ PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* 
 #ifdef __cplusplus
 }
 #endif
+
 

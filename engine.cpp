@@ -22,6 +22,7 @@
 #include "metadata_metrics.h"
 #include "static_initialization.h"
 #include "hyper_initialization.h"
+#include "training_state.h"
 #include "ConditionerActivation.h"
 #include "DirectTrainableFir.h"
 #include "PnamWaveformLoss.h"
@@ -4987,6 +4988,23 @@ PNAM_PUBLIC int pnam_host_parametric_sampled(PnamHostParametric* p,
 #endif
 }
 // Native-owned training storage shared as non-owning views by the app.
+PNAM_PUBLIC int pnam_training_rates_v1(int kind,double base,double factor,uint64_t stride,
+    uint64_t epoch,uint64_t first_update,uint64_t epochs,uint64_t steps,double warmup,
+    double* out,size_t count) {
+    return guard([&] {pnam::training_state::rates(kind,base,factor,stride,epoch,
+        first_update,epochs,steps,warmup,out,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_validate_weights_v1(const float* weights,size_t count) {
+    return guard([&] {pnam::training_state::validate_weights(weights,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_validate_adam_v1(const float* weights,const float* first,
+    const float* second,size_t count) {
+    return guard([&] {pnam::training_state::validate_adam(weights,first,second,count);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,size_t count,double rate) {
+    return guard([&] {pnam::training_state::average(average,weights,count,rate);return PNAM_OK;});
+}
+
 PNAM_PUBLIC float* pnam_training_storage_create(size_t count) {
     try {
         g_error.clear();
