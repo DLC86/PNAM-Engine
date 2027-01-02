@@ -56,7 +56,7 @@ endif()
 add_subdirectory("${CPUGRAD_DIR}" cpugrad-pnam)
 
 find_package(Threads REQUIRED)
-add_library(paranam_cpugrad SHARED engine.cpp training_files.cpp)
+add_library(paranam_cpugrad SHARED engine.cpp training_files.cpp training_model_layout.cpp)
 target_compile_features(paranam_cpugrad PRIVATE cxx_std_20)
 # Engine graph/loss headers do not require std::format. Avoid injecting a
 # compatibility overload into namespace std (Apple libc++ can expose its own
@@ -141,7 +141,7 @@ endif()
 
 option(PARANAM_CPUGRAD_CPU_ISA_VARIANTS "Build optional CPU SIMD libraries" ON)
 function(add_cpugrad_cpu_variant isa)
-  add_library(paranam_cpugrad_${isa} SHARED engine.cpp training_files.cpp)
+  add_library(paranam_cpugrad_${isa} SHARED engine.cpp training_files.cpp training_model_layout.cpp)
   target_compile_features(paranam_cpugrad_${isa} PRIVATE cxx_std_20)
   get_target_property(includes paranam_cpugrad INCLUDE_DIRECTORIES)
   target_include_directories(paranam_cpugrad_${isa} PRIVATE ${includes})
@@ -263,6 +263,10 @@ if(PNAM_ENGINE_BUILD_TESTS)
   target_include_directories(pnam_engine_training_buffers PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(pnam_engine_training_buffers PRIVATE paranam_cpugrad)
   add_test(NAME pnam_engine_training_buffers COMMAND pnam_engine_training_buffers)
+  add_executable(pnam_engine_training_model_layout tests/training_model_layout.cpp)
+  target_include_directories(pnam_engine_training_model_layout PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(pnam_engine_training_model_layout PRIVATE paranam_cpugrad)
+  add_test(NAME pnam_engine_training_model_layout COMMAND pnam_engine_training_model_layout)
 endif()
 
 if(PNAM_ENGINE_BUILD_TESTS AND PNAM_ENGINE_BUILD_CLI)

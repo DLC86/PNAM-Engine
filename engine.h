@@ -721,6 +721,16 @@ PNAM_PUBLIC int pnam_training_validate_weights_v1(const float* weights,size_t co
 PNAM_PUBLIC int pnam_training_validate_adam_v1(const float* weights,const float* first,
     const float* second,size_t count);
 PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,size_t count,double rate);
+// Owns two frozen training-side allocations. JSON describes the original
+// tensor order and stable offsets; head scale and fixed anchor are excluded
+// from Adam. Returned storage and metadata live until destroy.
+typedef struct PnamTrainingModelLayout PnamTrainingModelLayout;
+PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_create_v1(const char* template_json);
+PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_clone_v1(const PnamTrainingModelLayout* layout);
+PNAM_PUBLIC void pnam_training_model_layout_destroy_v1(PnamTrainingModelLayout* layout);
+PNAM_PUBLIC int pnam_training_model_layout_info_v1(PnamTrainingModelLayout* layout,const char** json);
+PNAM_PUBLIC int pnam_training_model_layout_storage_v1(PnamTrainingModelLayout* layout,size_t side,float** data,size_t* count);
+
 // Live model weights are borrowed; the caller must keep them alive and stable.
 // Mode: 0 off, 1 EMA, 2 SWA. Slots: 0 first moment, 1 second moment, 2 average.
 // Moment slots are zero-initialized; average slots appear only after seeding/restore.

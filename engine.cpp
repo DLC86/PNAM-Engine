@@ -24,6 +24,7 @@
 #include "hyper_initialization.h"
 #include "training_state.h"
 #include "training_buffers.h"
+#include "training_model_layout.h"
 #include "training_session.h"
 #include "training_telemetry.h"
 #include "training_files.h"
@@ -5181,6 +5182,23 @@ PNAM_PUBLIC int pnam_training_average_v1(float* average,const float* weights,siz
     return guard([&] {pnam::training_state::average(average,weights,count,rate);return PNAM_OK;});
 }
 
+
+
+PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_create_v1(const char* template_json) {
+    PnamTrainingModelLayout* result=nullptr;
+    guard([&]{result=pnam::training_model_layout::create(template_json);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC PnamTrainingModelLayout* pnam_training_model_layout_clone_v1(const PnamTrainingModelLayout* p) {
+    PnamTrainingModelLayout* result=nullptr;
+    guard([&]{result=pnam::training_model_layout::clone(p);return PNAM_OK;});return result;
+}
+PNAM_PUBLIC void pnam_training_model_layout_destroy_v1(PnamTrainingModelLayout* p){pnam::training_model_layout::destroy(p);}
+PNAM_PUBLIC int pnam_training_model_layout_info_v1(PnamTrainingModelLayout* p,const char** out) {
+    return guard([&]{require(out,"Missing model layout info destination");*out=pnam::training_model_layout::info(p);return PNAM_OK;});
+}
+PNAM_PUBLIC int pnam_training_model_layout_storage_v1(PnamTrainingModelLayout* p,size_t side,float** data,size_t* count) {
+    return guard([&]{require(data,"Missing model layout storage destination");*data=pnam::training_model_layout::storage(p,side,count);return PNAM_OK;});
+}
 
 struct PnamTrainingBuffers : pnam::training_buffers::Buffers {
     using Buffers::Buffers;
